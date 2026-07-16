@@ -1,24 +1,31 @@
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
 import { useApi } from './useApi.js'
 import { useRouter } from 'vue-router'
 
-const token = ref(localStorage.getItem('token') || null)
+const user = ref(null)
+const token = ref(sessionStorage.getItem('token') || null)
 
 export function useAuth() {
-  const { post } = useApi()
+  const { post, get } = useApi()
   const router = useRouter()
   const loading = ref(false)
   const error = ref(null)
+
+  const isLoggedIn = computed(() => !!token.value)
+  const isAdmin = computed(() => {
+    const roles = user.value?.Roles || user.value?.roles || []
+    return roles.some(r => r.name === 'admin')
+  })
 
   async function login(phone, password) {
     loading.value = true
     error.value = null
     try {
-      const data = await post('/auth/login', { phone, password })
+      const data = await post('/login', { username: phone, password })
       token.value = data.token
-      localStorage.setItem('token', data.token)
+      user.value = data.user
+      sessionStorage.setItem('token', data.token)
       router.push('/')
-      return data
     } catch (e) {
       error.value = e.message
       throw e
@@ -27,15 +34,26 @@ export function useAuth() {
     }
   }
 
+  async function checkAuth() {
+    if (!token.value) return false
+    try {
+      const data = await get('/users/me')
+      user.value = data
+      return true
+    } catch {
+      token.value = null
+      user.value = null
+      sessionStorage.removeItem('token')
+      return false
+    }
+  }
+
   function logout() {
     token.value = null
-    localStorage.removeItem('token')
+    user.value = null
+    sessionStorage.removeItem('token')
     router.push('/login')
   }
 
-  // Interceptor برای همه درخواست‌ها
-  const originalRequest = useApi().request
-  // (برای سادگی فعلاً token را دستی در header بگذارید - پایین‌تر توضیح دادم)
-
-  return { login, logout, token, loading, error }
+  return { login, logout, checkAuth, token, user, isLoggedIn, isAdmin, loading, error }
 }

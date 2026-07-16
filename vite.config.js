@@ -7,7 +7,7 @@ export default defineConfig({
     port: 5174,
     proxy: {
       '/api': {
-        target: 'http://localhost:3001',   // ← آدرس بک‌اند
+        target: 'https://mapiq.ir:3002',   // ← آدرس بک‌اند
         changeOrigin: true,
         secure: false,
         rewrite: (path) => path.replace(/^\/api/, '/api')

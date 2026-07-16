@@ -57,7 +57,9 @@ onMounted(load)
 .select-page {
   min-height: 100vh; display: flex; flex-direction: column;
   align-items: center; padding: 40px 20px;
-  background: radial-gradient(ellipse at top, #1a2744 0%, var(--bg) 60%);
+  background: radial-gradient(circle at 15% 0%, rgba(245,158,11,.06), transparent 35%),
+              radial-gradient(circle at 85% 15%, rgba(62,207,142,.05), transparent 35%),
+              var(--bg);
 }
 
 .select-hero { text-align: center; margin-bottom: 36px; }
