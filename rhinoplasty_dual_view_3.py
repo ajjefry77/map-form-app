@@ -641,10 +641,49 @@ DORSAL_RADIX_SEARCH_FRACTION: float = 0.18  # top fraction of the trace searched
                                              # posterior point of the nasofrontal
                                              # angle -- an image extremum, so it
                                              # does not depend on landmark accuracy)
-DORSAL_SUPRATIP_BLEND: float = 0.25         # supratip anchor = lerp(lm[29], tip, this).
-                                             # Stops short of the tip on purpose: the
-                                             # chord must NOT run over the tip lobule
-                                             # or it would de-project the tip.
+DORSAL_PRIOR_OVERSHOOT_FRACTION: float = 0.18   # extend the prior this far beyond
+                                                 # BOTH landmark endpoints, so the true
+                                                 # radix and tip are inside the traced
+                                                 # range even when the 3DMM fit places
+                                                 # its points short of them
+DORSAL_ENDPOINT_SEARCH_FRACTION: float = 0.12   # how far either endpoint may be
+                                                 # refined away from its landmark hint,
+                                                 # as a fraction of the radix->tip span.
+                                                 # The landmarks decide the
+                                                 # NEIGHBOURHOOD, the pixels decide the
+                                                 # exact point. Unbounded refinement is
+                                                 # what let the radix run 20px up into
+                                                 # the nasal root once the prior was
+                                                 # extended past the landmarks -- which
+                                                 # dropped the measured hump from 7.4px
+                                                 # to 2.0px on a test profile, because
+                                                 # a chord anchored above the radix
+                                                 # passes anterior to the real hump.
+DORSAL_SUPRATIP_BACKOFF: float = 0.14       # v3.1: the supratip is now found by
+                                             # stepping back this fraction of the
+                                             # radix->tip span from the PIXEL-DERIVED
+                                             # tip (the most anterior point of the
+                                             # traced silhouette), instead of being
+                                             # anchored on landmarks 29/30.
+                                             #
+                                             # Why: on a real patient photo the
+                                             # landmark-anchored version put the
+                                             # supratip end roughly halfway down the
+                                             # dorsum. The chord then spanned only the
+                                             # upper half, the hump apex sat outside
+                                             # it, the measured convexity came out
+                                             # near zero, and hump_reduction=100
+                                             # visibly did nothing -- while the overlay
+                                             # still reported 100% trace confidence,
+                                             # because the TRACE was fine and only the
+                                             # ENDPOINTS were wrong. Both endpoints are
+                                             # image extrema now (radix = most
+                                             # posterior, tip = most anterior), so
+                                             # neither inherits landmark error.
+DORSAL_SUPRATIP_BLEND: float = 0.25         # retained for the landmark-fallback path
+                                             # only (used when the trace is not
+                                             # confident enough to trust its own
+                                             # extrema)
 DORSAL_SEGMENT_MIN_SAMPLES: int = 12        # degenerate-segment floor
 
 # -- Target dorsal line -------------------------------------------------------
@@ -826,11 +865,133 @@ RADIX_DEPTH_SIGMA_RATIO_GM: float = 0.040   # NEW parameter, no IPD-relative
                                               # terms: tight/localized, since
                                               # the radix is a small area.
 
+# ==============================================================================
+# v3.1: SIGMA WIDENING + PER-PARAMETER SLIDER RANGES
+# ==============================================================================
+# The problem this solves, reported as "several parameters are not applying at
+# all and are throwing warnings":
+#
+# Every slider shared ONE range of +/-6 (% of glabella-menton), but each has its
+# own sigma. A Gaussian of sigma s reaches max |gradient| = A * 0.6065/s, and the
+# map tears once |gradient| hits 1.0. So the LARGEST fold-free amplitude is a
+# property of each parameter's sigma -- it is not the same number for all of
+# them, and +/-6 was far past it for most:
+#
+#     param             sigma@340px   |grad| at slider 6   fold-free max slider
+#     supratip_break        6.8px           1.82                   1.5
+#     columella_lift        8.8px           1.41                   1.9
+#     tip_width            14.3px           0.87                   3.1
+#     tip_projection       15.9px           0.78                   3.5
+#     dorsum_width         19.1px           0.65                   4.2
+#     alar_width           20.7px           0.59                   4.5
+#
+# So a user setting alar_width = 6 and tip_width = 5.2 was asking for something
+# geometrically impossible, the amplitude cap silently reduced it, the global
+# fold guard then scaled everything again, and the slider stopped corresponding
+# to anything. Capping a request is strictly worse than not offering it.
+#
+# Two coordinated changes:
+#   1) WIDEN the sigmas that were pinprick-tight. Every one of these is a soft
+#      tissue reshaping, not a scalpel line; the old values were small enough
+#      that the tool could only ever dent. Wider is both more natural-looking
+#      and more physically achievable.
+#   2) DERIVE each slider's range from its own sigma, so the maximum a user can
+#      dial is exactly the maximum that renders cleanly. Nothing is capped
+#      because nothing out of range can be requested.
+#
+# Net effect: every slider now delivers its full nominal value. Sliders whose
+# physics allows +/-6 keep it; the rest advertise the range they can honour.
+SIGMA_WIDENING: Dict[str, float] = {
+    # param            -> new sigma ratio (x glabella-menton)
+    "columella_lift":     0.048,   # was 0.026 -- 1.8x
+    "supratip_break":     0.040,   # was 0.020 -- 2.0x
+    "tip_width":          0.058,   # was 0.042
+    "tip_projection":     0.062,   # was 0.047
+    "radix_depth":        0.058,   # was 0.040
+    "dorsum_height":      0.075,   # was 0.062
+    "dorsum_width":       0.070,   # was 0.056
+    "alar_width":         0.072,   # was 0.061
+    "tip_rotation":       0.085,   # was 0.078
+    "asymmetry_correction": 0.095,  # was 0.085
+}
+
+COLUMELLA_SIGMA_RATIO_GM = SIGMA_WIDENING["columella_lift"]
+SUPRATIP_BREAK_SIGMA_RATIO_GM = SIGMA_WIDENING["supratip_break"]
+TIP_WIDTH_SIGMA_RATIO_GM = SIGMA_WIDENING["tip_width"]
+TIP_PROJECTION_SIGMA_RATIO_GM = SIGMA_WIDENING["tip_projection"]
+RADIX_DEPTH_SIGMA_RATIO_GM = SIGMA_WIDENING["radix_depth"]
+DORSUM_HEIGHT_SIGMA_RATIO_GM = SIGMA_WIDENING["dorsum_height"]
+DORSUM_WIDTH_SIGMA_RATIO_GM = SIGMA_WIDENING["dorsum_width"]
+ALAR_WIDTH_SIGMA_RATIO_GM = SIGMA_WIDENING["alar_width"]
+TIP_ROTATION_SIGMA_RATIO_GM = SIGMA_WIDENING["tip_rotation"]
+ASYMMETRY_SIGMA_RATIO_GM = SIGMA_WIDENING["asymmetry_correction"]
+
+# Nominal ceiling. A parameter whose sigma supports more than this is still
+# capped here, because beyond ~6% of face height an edit stops being a
+# simulation of surgery.
+SLIDER_NOMINAL_MAX: float = 6.0
+
+
+def max_fold_free_slider_pct(param: str) -> float:
+    """
+    The largest slider value (% of glabella-menton) this parameter can deliver
+    without its own displacement gradient reaching the fold threshold.
+
+    Inverts  |grad| = A * GAUSSIAN_MAX_SLOPE_COEFF / sigma  <= budget  for A,
+    then expresses A as a percentage of scale_anchor. Both A and sigma are
+    proportional to scale_anchor, so the result is resolution-independent --
+    one number that is correct for a 400px crop and a 4000px portrait alike.
+    """
+    sigma_ratio = SIGMA_WIDENING.get(param)
+    if not sigma_ratio:
+        return SLIDER_NOMINAL_MAX
+    limit_ratio = PER_PARAM_GRADIENT_BUDGET * sigma_ratio / GAUSSIAN_MAX_SLOPE_COEFF
+    return float(min(SLIDER_NOMINAL_MAX, round(limit_ratio * 100.0, 1)))
+
 # --- Isolation-boundary ratios, same re-basing ---
 LIP_LOCK_OFFSET_RATIO_GM: float = LIP_LOCK_OFFSET_RATIO / GLABELLA_MENTON_TO_IPD_RATIO
 LIP_TRANSITION_BAND_RATIO_GM: float = LIP_TRANSITION_BAND_RATIO / GLABELLA_MENTON_TO_IPD_RATIO
 LATERAL_TRANSITION_BAND_RATIO_GM: float = LATERAL_TRANSITION_BAND_RATIO / GLABELLA_MENTON_TO_IPD_RATIO
 MAX_DISPLACEMENT_RATIO_GM: float = MAX_DISPLACEMENT_RATIO / GLABELLA_MENTON_TO_IPD_RATIO
+
+# ==============================================================================
+# v3.1: LATERAL LOCK REBUILT -- the frontal "parameters not applying" bug
+# ==============================================================================
+# The old lateral lock measured its transition band as
+#     min(cap, (inner_canthus_x - ala_x) * LATERAL_SAFETY_FRACTION)
+# and asserted, in its own docstring, that this MATHEMATICALLY GUARANTEED the
+# lock lands strictly before the inner eye corner.
+#
+# It does -- but the premise is anatomically wrong. On adult proportions the
+# ALAR BASE IS LATERAL TO THE INNER CANTHUS, not medial to it. At
+# scale_anchor = 340px (glabella-menton 120mm):
+#     alar base half-width   ~17mm ->  48px from the midline
+#     inner canthus          ~16mm ->  45px from the midline
+#     inner_canthus - ala               = -3px
+# so the gap is NEGATIVE, max(gap, EPSILON) makes the band ~1e-7px, and the
+# "smooth" lock becomes a HARD STEP sitting exactly on the ala landmark.
+#
+# Consequences, both of which were reported: the alar_width and tip_width pinches
+# were multiplied by a mask that goes 1 -> 0 across a single pixel right where
+# those parameters do their work, so they were largely CANCELLED; and a step that
+# steep tears the image, which the fold guard then answered by scaling the whole
+# non-hump field back to 7%. Two "parameters not applying" symptoms, one cause.
+#
+# The fix keeps the INTENT -- do not disturb the eyes or the lateral cheeks --
+# and drops the broken premise. The protected reference is now the OUTER canthus,
+# which is genuinely far lateral to the nose (~127px vs the ala's 48px), and the
+# band has a floor so it can never collapse to a step again.
+LATERAL_MIN_TRANSITION_RATIO_GM: float = 0.070   # x scale_anchor: hard floor on the
+                                                  # lateral ease width (~24px at 340px).
+                                                  # A mask edge steeper than the field
+                                                  # it gates is a tear generator, so
+                                                  # the floor is a correctness
+                                                  # requirement, not a nicety.
+LATERAL_OUTER_SAFETY_FRACTION: float = 0.55       # the lock may consume at most this
+                                                  # much of the REAL measured gap
+                                                  # between the ala and the OUTER eye
+                                                  # corner, leaving >= 45% as a hard
+                                                  # buffer before the eye itself.
 
 # --- Profile (3DDFA_V2 68-pt) topology-specific anchors ---
 PROFILE_LIP_PROTECTION_IDX: int = 51   # top-center of the OUTER upper lip
@@ -982,12 +1143,17 @@ def _gradient_safe_amplitude(
     limit = budget * sigma / GAUSSIAN_MAX_SLOPE_COEFF
     if abs(amplitude) <= limit:
         return amplitude
-    if label:
+    # Since v3.1 every slider's range is derived from its own sigma
+    # (max_fold_free_slider_pct), so this should now be unreachable from the UI
+    # and only fires for a programmatic caller passing an out-of-range value.
+    # It stays as a backstop, but it no longer narrates on ordinary use -- it was
+    # printing on almost every render, which is how a real warning gets ignored.
+    # 1.02 tolerance keeps float round-off at the exact range limit silent.
+    if label and abs(amplitude) > limit * 1.02:
         print(
-            f"ℹ️ '{label}' amplitude limited {abs(amplitude):.1f}px -> {limit:.1f}px: "
-            f"at sigma={sigma:.1f}px anything steeper would fold the image on its own "
-            f"(max |gradient| would exceed {budget:.2f}). Widen this parameter's sigma "
-            "ratio if you need a larger effect from it."
+            f"ℹ️ '{label}' amplitude limited {abs(amplitude):.1f}px -> {limit:.1f}px "
+            f"(sigma={sigma:.1f}px). Anything steeper folds the image on its own. This "
+            f"is above the slider's own range, so it came from a direct API call."
         )
     return float(np.sign(amplitude) * limit)
 
@@ -1177,7 +1343,18 @@ def _bridge_prior_curve(
     degree = 2 if u_coords.size >= 3 else 1
     coeffs = np.polyfit(u_coords, v_coords, degree)
 
-    u_samples = np.linspace(0.0, length, n_samples)
+    # Extend past the tip landmark. 3DDFA_V2's point 30 is a 3DMM fit and often
+    # lands SHORT of the true pronasale, which truncated the traced curve above
+    # the tip -- and once the curve stops above the tip, the supratip anchor and
+    # therefore the whole target chord land too high, and the measured hump
+    # collapses toward zero. Overshooting costs nothing (the segment resolution
+    # below picks the real endpoints out of the traced curve) and guarantees the
+    # tip is inside the traced range.
+    u_samples = np.linspace(
+        -DORSAL_PRIOR_OVERSHOOT_FRACTION * length,
+        (1.0 + DORSAL_PRIOR_OVERSHOOT_FRACTION) * length,
+        n_samples,
+    )
     v_samples = np.polyval(coeffs, u_samples)
     return (
         p0[None, :]
@@ -1381,35 +1558,96 @@ def _trace_dorsal_silhouette(
     return curve, best_fraction
 
 
+def _prior_landmark_indices(n_samples: int) -> Tuple[int, int]:
+    """
+    Where the two BRIDGE LANDMARKS sit inside a curve built by
+    _bridge_prior_curve(), which spans
+        [-overshoot * L,  (1 + overshoot) * L]
+    so the radix landmark is at fraction overshoot/(1+2*overshoot) and the tip
+    landmark at (1+overshoot)/(1+2*overshoot).
+
+    Used to bound the endpoint refinement search. Derived from the overshoot
+    constant rather than hardcoded, so changing DORSAL_PRIOR_OVERSHOOT_FRACTION
+    cannot silently desynchronise the two.
+    """
+    overshoot = DORSAL_PRIOR_OVERSHOOT_FRACTION
+    span = 1.0 + 2.0 * overshoot
+    radix_index = int(round(overshoot / span * (n_samples - 1)))
+    tip_index = int(round((1.0 + overshoot) / span * (n_samples - 1)))
+    return radix_index, tip_index
+
+
 def _resolve_dorsal_segment(
     curve: np.ndarray,
     landmarks: List[Tuple[float, float]],
     supratip_landmark_idx: int,
     tip_idx: int,
     anterior_hat: np.ndarray,
+    trust_curve_extrema: bool = True,
 ) -> Tuple[int, int]:
     """
-    Picks the two sample indices the target line is anchored to.
+    Picks the two sample indices the target line is anchored to. BOTH are image
+    extrema of the traced silhouette when the trace is trustworthy, so neither
+    inherits the 3DMM landmark error that broke the previous version.
 
-    Radix: the MOST POSTERIOR point within the top DORSAL_RADIX_SEARCH_FRACTION
-    of the trace. The radix is by definition the deepest point of the
-    nasofrontal angle, which is an extremum of the traced curve itself, so
-    this is measured from pixels and does not inherit landmark 27's error.
+        RADIX   = the most POSTERIOR point of the upper curve. By definition the
+                  deepest point of the nasofrontal angle.
+        TIP     = the most ANTERIOR point of the lower curve. By definition the
+                  pronasale.
+        SUPRATIP = TIP stepped back by DORSAL_SUPRATIP_BACKOFF of the span.
 
-    Supratip: the trace point nearest lerp(lm[29], tip, DORSAL_SUPRATIP_BLEND).
-    Deliberately stops short of the tip -- anchoring on the tip would run the
-    chord over the tip lobule and de-project the tip while "removing the
-    hump".
+    The chord must stop short of the tip: running it over the tip lobule would
+    de-project the tip while claiming to remove a hump. Backing off a fixed
+    fraction of the measured span does that scale-independently.
+
+    trust_curve_extrema=False falls back to the old landmark-anchored supratip,
+    for the case where the trace was not confident and `curve` is really just
+    the landmark prior -- there is no point taking extrema of a curve that came
+    from the landmarks in the first place.
     """
     n = curve.shape[0]
-    window = max(int(DORSAL_RADIX_SEARCH_FRACTION * n), 3)
-    i0 = int(np.argmin(curve[:window] @ anterior_hat))
+    projection = curve @ anterior_hat
 
-    supratip_anchor = (
-        np.array(landmarks[supratip_landmark_idx], dtype=np.float64) * (1.0 - DORSAL_SUPRATIP_BLEND)
-        + np.array(landmarks[tip_idx], dtype=np.float64) * DORSAL_SUPRATIP_BLEND
-    )
-    i1 = int(np.argmin(((curve - supratip_anchor) ** 2).sum(axis=1)))
+    radix_hint, tip_hint = _prior_landmark_indices(n)
+    reach = max(int(round(DORSAL_ENDPOINT_SEARCH_FRACTION * max(tip_hint - radix_hint, 1))), 2)
+
+    def refine(hint: int, want_minimum: bool) -> int:
+        """Snap `hint` to a nearby extremum of the anterior projection, but ONLY
+        if that extremum is genuinely INTERIOR to the search window.
+
+        An extremum landing on a window edge means the projection is monotone
+        across the whole window -- there is no anatomical extremum there, and
+        argmin/argmax is just reporting the edge. Accepting it makes the endpoint
+        a function of the arbitrary window width instead of the anatomy: measured
+        on a test profile whose traced curve was monotone through the radix, that
+        moved the chord anchor 20px up the nasal root and cut the measured hump
+        from 7.2px to 2.0px. A real nasofrontal angle IS a local minimum and is
+        still found; when there is not one, the landmark hint is the honest
+        answer."""
+        lo = max(hint - reach, 0)
+        hi = min(hint + reach + 1, n)
+        if hi - lo < 3:
+            return int(np.clip(hint, 0, n - 1))
+        window = projection[lo:hi]
+        offset = int(np.argmin(window) if want_minimum else np.argmax(window))
+        if offset == 0 or offset == window.size - 1:
+            return int(np.clip(hint, 0, n - 1))
+        return lo + offset
+
+    i0 = refine(radix_hint, want_minimum=True) if trust_curve_extrema else radix_hint
+    i0 = int(np.clip(i0, 0, n - 2))
+
+    if trust_curve_extrema:
+        i_tip = max(refine(tip_hint, want_minimum=False), i0 + DORSAL_SEGMENT_MIN_SAMPLES)
+        backoff = max(int(round(DORSAL_SUPRATIP_BACKOFF * (i_tip - i0))), 2)
+        i1 = i_tip - backoff
+    else:
+        supratip_anchor = (
+            np.array(landmarks[supratip_landmark_idx], dtype=np.float64) * (1.0 - DORSAL_SUPRATIP_BLEND)
+            + np.array(landmarks[tip_idx], dtype=np.float64) * DORSAL_SUPRATIP_BLEND
+        )
+        i1 = int(np.argmin(((curve - supratip_anchor) ** 2).sum(axis=1)))
+
     i1 = min(max(i1, i0 + DORSAL_SEGMENT_MIN_SAMPLES), n - 1)
     return i0, i1
 
@@ -1584,7 +1822,8 @@ def build_dorsal_reduction_field(
     curve = _resample_polyline(traced, DORSAL_TRACE_SAMPLES)
     _, normals = _polyline_frame(curve, anterior_hat)
     i0, i1 = _resolve_dorsal_segment(
-        curve, landmarks, supratip_landmark_idx, tip_idx, anterior_hat
+        curve, landmarks, supratip_landmark_idx, tip_idx, anterior_hat,
+        trust_curve_extrema=not used_fallback,
     )
 
     profile = _dorsal_cut_profile(curve, normals, i0, i1, scale_anchor, reduction)
@@ -1823,6 +2062,74 @@ def _accumulate_pinch(
 # smoothstep primitive)
 # ------------------------------------------------------------------------------
 
+def _record_coverage(
+    coverage: Optional[Dict[str, Dict[str, float]]],
+    param: str,
+    a_px: float,
+    b_px: float,
+) -> None:
+    """Notes how many pixels of displacement `param` actually contributed in the
+    view currently being rendered. See the `coverage` declaration in
+    apply_rhinoplasty for why this is worth tracking explicitly."""
+    if coverage is None:
+        return
+    amplitude = float(np.hypot(a_px, b_px))
+    coverage[param] = {"amplitude_px": amplitude, "applied": 1.0 if amplitude > 0.05 else 0.0}
+
+
+def _accumulate_bilateral(
+    total_dx: np.ndarray,
+    landmarks: List[Tuple[float, float]],
+    param: str,
+    strength_pct: float,
+    scale_anchor: float,
+    view_type: str,
+    frontal_pair: Tuple[int, int],
+    profile_anchor_idx: int,
+    facing_sign: float,
+    x_grid: np.ndarray,
+    y_grid: np.ndarray,
+    coverage: Optional[Dict[str, Dict[str, float]]] = None,
+) -> np.ndarray:
+    """
+    ONE implementation of a bilateral narrowing parameter for BOTH views.
+
+    Frontal: a symmetric pinch between the two landmarks of `frontal_pair`.
+    Profile: a single posterior push on `profile_anchor_idx`, scaled by this
+    parameter's KINEMATIC_MAP z-weight -- because a lateral photo shows only one
+    side, so there is no second point to pinch against, but the silhouette it
+    does show is drawn by the width being reduced.
+
+    Why this exists: dorsum_width, tip_width and alar_width were three
+    near-identical copies of the same logic, and two of the three had drifted
+    into being frontal-only (`if ... and is_frontal`) while the third had a
+    profile branch. That is exactly how the two views got out of sync, and
+    keeping three copies is how it would happen again. One function, one
+    behaviour, both views.
+    """
+    is_frontal = view_type == "frontal"
+    sigma = SIGMA_WIDENING[param] * scale_anchor
+    a_pct, _ = _kinematic_strength(param, strength_pct, view_type)
+    if not a_pct:
+        _record_coverage(coverage, param, 0.0, 0.0)
+        return total_dx
+
+    a_px = _gradient_safe_amplitude((a_pct / 100.0) * scale_anchor, sigma, param)
+    _record_coverage(coverage, param, a_px, 0.0)
+
+    if is_frontal:
+        return _accumulate_pinch(
+            total_dx, landmarks, frontal_pair[0], frontal_pair[1],
+            a_px, sigma, x_grid, y_grid,
+        )
+
+    # Profile: narrowing pulls the visible silhouette posteriorly. Positive
+    # slider == narrower == silhouette moves back, hence the facing_sign factor
+    # and the same backward-mapping inversion _accumulate_pinch documents.
+    weight = _gaussian_falloff(x_grid, y_grid, landmarks[profile_anchor_idx], sigma)
+    return total_dx + (a_px * facing_sign) * weight
+
+
 def _smoothstep_lock_mask(
     coord_grid: np.ndarray,
     lock_boundary: float,
@@ -1997,11 +2304,42 @@ PROFILE_LANDMARK_MAP: Dict[str, object] = {
 # point to tune against real before/after pairs, exactly like every other
 # calibrated ratio in this file.
 # ------------------------------------------------------------------------------
+# ------------------------------------------------------------------------------
+# v3.1 CROSS-VIEW SYNC FIX
+# Reported symptom: "the profile view is completely out of sync with the frontal
+# view." With alar_width=6, tip_width=5.2 and dorsum_width=1.3 set, the frontal
+# render changed visibly and the profile barely moved -- because all three of
+# those parameters had z == 0.0 here AND an `and is_frontal` guard in
+# apply_rhinoplasty. Two independent reasons for the same parameter to do nothing
+# in profile, so the two views could not agree by construction.
+#
+# That was wrong on the anatomy. Narrowing the nose is mostly perpendicular to a
+# lateral camera, but it is NOT invisible to one: the lateral silhouette at the
+# tip and the alar base is drawn by the widest part of the nose, so pulling the
+# side walls in pulls that silhouette in too. A modest z correlate (0.30) is the
+# honest model -- much smaller than the frontal effect, but not zero.
+#
+# The two genuinely single-view parameters are called out explicitly below and
+# surfaced in the UI, so "invisible in this view" is always either a documented
+# anatomical fact the user can read, or a bug -- never an unexplained silence.
+# ------------------------------------------------------------------------------
+BILATERAL_PROFILE_CORRELATE: float = 0.30
+
 KINEMATIC_MAP: Dict[str, Dict[str, float]] = {
     "hump_reduction":       {"x": 0.0,  "y": -0.20, "z": -1.0},
-    "tip_width":            {"x": +1.0, "y": 0.0,  "z": 0.0},
+
+    # Narrowing a bulbous tip pulls the lateral tip silhouette in as well --
+    # was z = 0.0, which made this frontal-only.
+    "tip_width":            {"x": +1.0, "y": 0.0,  "z": +BILATERAL_PROFILE_CORRELATE},
+
     "columella_lift":       {"x": 0.0,  "y": +1.0, "z": -0.10},
     "supratip_break":       {"x": 0.0,  "y": +0.05, "z": -1.0},
+
+    # LEGITIMATELY FRONTAL-ONLY. A crooked nose deviates left/right about the
+    # midline; a true lateral camera looks straight down that axis, so there is
+    # no lateral component for it to show. z = 0.0 is correct anatomy, not a
+    # missing feature -- and unlike the cases above, this one is stated in the
+    # slider's own help text so the user is not left guessing.
     "asymmetry_correction": {"x": +1.0, "y": 0.0,  "z": 0.0},
     # +raises the bridge line / -reduces (de-humps) it. Raising the bridge
     # also nudges its forward profile line out a little; lowering it pulls
@@ -2009,21 +2347,23 @@ KINEMATIC_MAP: Dict[str, Dict[str, float]] = {
     # Primarily a Y-axis effect.
     "dorsum_height":  {"x": 0.0,  "y": +1.0, "z": +0.15},
 
-    # The ONE parameter that is legitimately invisible from frontal. The
-    # radix sits on the midline sagittal plane -- a frontal camera looks
-    # straight down the axis this slider moves along, so it shows neither
-    # lateral (x) nor meaningful vertical (y) displacement. (x, y) = (0, 0)
-    # here means the frontal render correctly gets a zero displacement field
-    # for this parameter; that's correct anatomy, not a missing feature.
+    # LEGITIMATELY PROFILE-ONLY, and the mirror image of asymmetry_correction
+    # above. The radix sits on the midline sagittal plane, so a frontal camera
+    # looks straight down the axis this slider moves along and sees neither
+    # lateral (x) nor meaningful vertical (y) displacement. (x, y) = (0, 0) is
+    # correct anatomy; it is stated in the slider's help text too.
     "radix_depth":    {"x": 0.0,  "y": 0.0,  "z": +1.0},
 
-    # Pure bilateral narrowing of the bony/cartilaginous bridge walls -- no
-    # depth or height component at all.
-    "dorsum_width":   {"x": +1.0, "y": 0.0,  "z": 0.0},
+    # Bilateral narrowing of the bony/cartilaginous bridge walls. Was z = 0.0,
+    # i.e. frontal-only; narrowing the vault does visibly narrow the lateral
+    # bridge silhouette too, so it now carries the standard bilateral correlate.
+    "dorsum_width":   {"x": +1.0, "y": 0.0,  "z": +BILATERAL_PROFILE_CORRELATE},
 
-    # Mostly lateral nostril-base narrowing, tiny z leakage (pinching the
-    # base very slightly changes its forward silhouette too).
-    "alar_width":     {"x": +1.0, "y": 0.0,  "z": +0.05},
+    # Lateral nostril-base narrowing. Was z = +0.05, which is small enough to be
+    # indistinguishable from zero at any usable slider value -- an alar base
+    # cinch is clearly visible in profile, so this now uses the same correlate as
+    # the other two bilateral parameters.
+    "alar_width":     {"x": +1.0, "y": 0.0,  "z": +BILATERAL_PROFILE_CORRELATE},
 
     # Lifting the tip upward also rotates it slightly toward the face
     # (de-projecting a touch as it rotates about the nasolabial pivot) --
@@ -2036,6 +2376,55 @@ KINEMATIC_MAP: Dict[str, Dict[str, float]] = {
     # the front (foreshortening), and the reverse when de-projected.
     "tip_projection": {"x": +0.15, "y": +0.15, "z": +1.0},
 }
+
+# ------------------------------------------------------------------------------
+# v3.1: WHICH VIEWS EACH PARAMETER CAN AFFECT
+# Declared once, used by both the coverage report and the UI help text, so the
+# app can never claim one thing and do another. Only the two entries below are
+# genuinely single-view; every other parameter must move BOTH renders, and the
+# coverage report will say so if one of them silently does not.
+# ------------------------------------------------------------------------------
+SINGLE_VIEW_PARAMS: Dict[str, str] = {
+    "asymmetry_correction": "frontal",   # pure left/right deviation about the midline;
+                                          # a true lateral camera looks down that axis
+    "radix_depth": "profile",             # pure sagittal-midline depth; a frontal camera
+                                          # looks down THAT axis
+}
+
+
+def describe_parameter_coverage(
+    params: Dict[str, float],
+    coverage: Dict[str, Dict[str, float]],
+    view_type: str,
+) -> List[str]:
+    """
+    One line per slider the user actually moved, saying how many pixels it
+    contributed to THIS view -- and, when it contributed nothing, whether that is
+    expected anatomy or something to investigate.
+
+    This exists because "several parameters are not applying at all" was
+    previously impossible to confirm or refute from the outside: a parameter that
+    was frontal-only, one that was gradient-capped to near zero, and one that hit
+    a genuine bug all looked identical in the render. Now they read differently.
+    """
+    lines: List[str] = []
+    for name, value in sorted(params.items()):
+        if not value:
+            continue
+        record = coverage.get(name)
+        amplitude = record["amplitude_px"] if record else 0.0
+        if amplitude > 0.05:
+            unit = "px cut" if name == "hump_reduction" else "px"
+            lines.append(f"   • {name:<22} {value:+6.1f} -> {amplitude:5.1f}{unit}")
+        elif SINGLE_VIEW_PARAMS.get(name) not in (None, view_type):
+            other = SINGLE_VIEW_PARAMS[name]
+            lines.append(f"   • {name:<22} {value:+6.1f} -> not visible in {view_type} "
+                         f"(anatomically {other}-only)")
+        else:
+            lines.append(f"   • {name:<22} {value:+6.1f} -> NO EFFECT APPLIED "
+                         f"<-- unexpected in {view_type}, investigate")
+    return lines
+
 
 VIEW_READS: Dict[str, Tuple[str, str]] = {
     "frontal": ("x", "y"),
@@ -2082,20 +2471,35 @@ def _resolve_isolation_boundaries_frontal_gm(
     ala_b_x = float(landmarks[ALAR_WIDTH_LANDMARKS[1]][0])
     ala_left_x, ala_right_x = (ala_a_x, ala_b_x) if ala_a_x <= ala_b_x else (ala_b_x, ala_a_x)
 
-    eye_a_x = float(landmarks[INNER_EYE_CORNER_LANDMARKS[0]][0])
-    eye_b_x = float(landmarks[INNER_EYE_CORNER_LANDMARKS[1]][0])
-    eye_inner_left_x, eye_inner_right_x = (
-        (eye_a_x, eye_b_x) if eye_a_x <= eye_b_x else (eye_b_x, eye_a_x)
+    # v3.1: measured against the OUTER canthi, not the inner ones. See the
+    # LATERAL LOCK REBUILT block in the constants section -- the inner canthus is
+    # anatomically lateral to the alar base, which collapsed this band to a step.
+    outer_a_x = float(landmarks[IPD_LANDMARKS[0]][0])
+    outer_b_x = float(landmarks[IPD_LANDMARKS[1]][0])
+    eye_outer_left_x, eye_outer_right_x = (
+        (outer_a_x, outer_b_x) if outer_a_x <= outer_b_x else (outer_b_x, outer_a_x)
     )
 
-    lateral_cap = LATERAL_TRANSITION_BAND_RATIO_GM * scale_anchor
+    desired_band = LATERAL_TRANSITION_BAND_RATIO_GM * scale_anchor
+    min_band = LATERAL_MIN_TRANSITION_RATIO_GM * scale_anchor
 
-    right_gap = max(eye_inner_right_x - ala_right_x, EPSILON)
-    right_transition_band = min(lateral_cap, right_gap * LATERAL_SAFETY_FRACTION)
+    # Full effect is preserved out to the ala, then eased to EXACTLY 0.0 over a
+    # band that is at least min_band wide and at most LATERAL_OUTER_SAFETY_FRACTION
+    # of the real distance to that side's outer eye corner. The floor comes first
+    # in the clip so a face with unusually close-set eyes gets a usable band
+    # rather than a step -- on such a face the lock simply sits proportionally
+    # nearer the eye, which is the correct trade: a slightly closer lock is
+    # cosmetically invisible, a step is a visible tear.
+    right_gap = max(eye_outer_right_x - ala_right_x, min_band)
+    right_transition_band = float(np.clip(
+        desired_band, min_band, max(right_gap * LATERAL_OUTER_SAFETY_FRACTION, min_band)
+    ))
     right_lock_boundary_x = ala_right_x + right_transition_band
 
-    left_gap = max(ala_left_x - eye_inner_left_x, EPSILON)
-    left_transition_band = min(lateral_cap, left_gap * LATERAL_SAFETY_FRACTION)
+    left_gap = max(ala_left_x - eye_outer_left_x, min_band)
+    left_transition_band = float(np.clip(
+        desired_band, min_band, max(left_gap * LATERAL_OUTER_SAFETY_FRACTION, min_band)
+    ))
     left_lock_boundary_x = ala_left_x - left_transition_band
 
     return {
@@ -2307,6 +2711,15 @@ def apply_rhinoplasty(
     hump_dx: np.ndarray = np.zeros((h, w), dtype=np.float32)
     hump_dy: np.ndarray = np.zeros((h, w), dtype=np.float32)
 
+    # v3.1: per-parameter coverage report. Records, for every slider the user
+    # moved, the actual pixel amplitude THIS view applied. This is what makes
+    # "that parameter isn't doing anything" a checkable statement instead of a
+    # guess: a slider that is nonzero but reports amplitude_px ~ 0 is either
+    # legitimately invisible in this view (asymmetry_correction in profile,
+    # radix_depth in frontal -- both flagged as such) or a bug. Surfaced through
+    # `diagnostics` and printed once per render by the Gradio callback.
+    coverage: Dict[str, Dict[str, float]] = {}
+
     # --- Per-view anchor lookup for the single-Gaussian-push parameters
     # that exist in both views (dorsum_height uses a 3-point max-stack in
     # both; the rest are single points). radix_idx is unused on the
@@ -2335,6 +2748,7 @@ def apply_rhinoplasty(
             a_px *= facing_sign   # "a" reads the z (depth) axis in profile
         total_dx = total_dx + a_px * weight
         total_dy = total_dy + b_px * weight
+        _record_coverage(coverage, "tip_rotation", a_px, b_px)
 
     # --- 2) DORSUM HEIGHT (max-stack across the bridge, both views) ---
     dorsum_height_pct = float(params.get("dorsum_height", 0.0))
@@ -2356,6 +2770,7 @@ def apply_rhinoplasty(
             a_px *= facing_sign
         total_dx = total_dx + a_px * weight
         total_dy = total_dy + b_px * weight
+        _record_coverage(coverage, "dorsum_height", a_px, b_px)
 
     # --- 3) RADIX DEPTH (NEW slider -- legitimately frontal-invisible; see
     # KINEMATIC_MAP's own comment on this parameter) ---
@@ -2371,52 +2786,33 @@ def apply_rhinoplasty(
                 a_px *= facing_sign
             total_dx = total_dx + a_px * weight
             total_dy = total_dy + b_px * weight
+            _record_coverage(coverage, "radix_depth", a_px, b_px)
 
-    # --- 4) DORSUM WIDTH -- bilateral X-axis pinch, FRONTAL topology only.
-    # KINEMATIC_MAP's z-weight for this parameter is exactly 0.0, so the
-    # profile view correctly contributes nothing here with no special-
-    # casing needed -- there's no bilateral pair to pinch in a lateral
-    # photo anyway (only one side of the nose is visible). ---
+    # --- 4) DORSUM WIDTH -- bilateral, BOTH views (v3.1). Was frontal-only. ---
     dorsum_width_pct = float(params.get("dorsum_width", 0.0))
-    if dorsum_width_pct and is_frontal:
-        a_pct, _ = _kinematic_strength("dorsum_width", dorsum_width_pct, view_type)
-        a_px = (a_pct / 100.0) * scale_anchor
-        sigma = DORSUM_WIDTH_SIGMA_RATIO_GM * scale_anchor
-        a_px = _gradient_safe_amplitude(a_px, sigma, "dorsum_width")
-        total_dx = _accumulate_pinch(
-            total_dx, landmarks,
-            DORSUM_WIDTH_LANDMARKS[0], DORSUM_WIDTH_LANDMARKS[1],
-            a_px, sigma, x_grid, y_grid,
+    if dorsum_width_pct:
+        total_dx = _accumulate_bilateral(
+            total_dx, landmarks, "dorsum_width", dorsum_width_pct,
+            scale_anchor, view_type,
+            frontal_pair=DORSUM_WIDTH_LANDMARKS,
+            profile_anchor_idx=PROFILE_LANDMARK_MAP["dorsum_bridge"][1],
+            facing_sign=facing_sign, x_grid=x_grid, y_grid=y_grid,
+            coverage=coverage,
         )
 
-    # --- 5) ALAR WIDTH -- bilateral pinch in frontal (two symmetric ala
-    # landmarks exist); single-point directional push in profile (only ONE
-    # ala is visible in a lateral photo, so there's no second point to
-    # pinch against -- its small KINEMATIC_MAP z-leak is instead read as a
-    # nudge on the one visible alar_base landmark). ---
+    # --- 5) ALAR WIDTH -- bilateral, BOTH views (v3.1). Its profile branch used
+    # a z-weight of 0.05, small enough to be indistinguishable from doing
+    # nothing; it now uses the shared bilateral correlate. ---
     alar_width_pct = float(params.get("alar_width", 0.0))
     if alar_width_pct:
-        if is_frontal:
-            a_pct, _ = _kinematic_strength("alar_width", alar_width_pct, view_type)
-            a_px = (a_pct / 100.0) * scale_anchor
-            sigma = ALAR_WIDTH_SIGMA_RATIO_GM * scale_anchor
-            a_px = _gradient_safe_amplitude(a_px, sigma, "alar_width")
-            total_dx = _accumulate_pinch(
-                total_dx, landmarks,
-                ALAR_WIDTH_LANDMARKS[0], ALAR_WIDTH_LANDMARKS[1],
-                a_px, sigma, x_grid, y_grid,
-            )
-        else:
-            a_pct, _ = _kinematic_strength("alar_width", alar_width_pct, view_type)
-            if a_pct:   # true only because KINEMATIC_MAP["alar_width"]["z"] != 0
-                sigma = ALAR_WIDTH_SIGMA_RATIO_GM * scale_anchor
-                weight = _gaussian_falloff(
-                    x_grid, y_grid, landmarks[PROFILE_LANDMARK_MAP["alar_base"]], sigma
-                )
-                a_px = _gradient_safe_amplitude(
-                    (a_pct / 100.0) * scale_anchor, sigma, "alar_width"
-                ) * facing_sign
-                total_dx = total_dx + a_px * weight
+        total_dx = _accumulate_bilateral(
+            total_dx, landmarks, "alar_width", alar_width_pct,
+            scale_anchor, view_type,
+            frontal_pair=ALAR_WIDTH_LANDMARKS,
+            profile_anchor_idx=PROFILE_LANDMARK_MAP["alar_base"],
+            facing_sign=facing_sign, x_grid=x_grid, y_grid=y_grid,
+            coverage=coverage,
+        )
 
     # --- 6) TIP PROJECTION (renamed slider, was tip_refinement -- dedicated
     # Z-axis push, single anchor at the tip in both views) ---
@@ -2431,6 +2827,7 @@ def apply_rhinoplasty(
             a_px *= facing_sign
         total_dx = total_dx + a_px * weight
         total_dy = total_dy + b_px * weight
+        _record_coverage(coverage, "tip_projection", a_px, b_px)
 
     # --- 7) DORSUM HUMP REDUCTION -- REWRITTEN (v3).
     # No longer a translated Gaussian blob (see the long root-cause note in
@@ -2464,6 +2861,10 @@ def apply_rhinoplasty(
                 facing_sign=facing_sign,
                 diagnostics=dorsal_diag,
             )
+            _record_coverage(
+                coverage, "hump_reduction",
+                float(dorsal_diag.get("max_cut_px", 0.0)), 0.0,
+            )
             if diagnostics is not None:
                 diagnostics["dorsal"] = dorsal_diag
         elif HUMP_FRONTAL_NARROWING_RATIO > 0.0:
@@ -2476,23 +2877,24 @@ def apply_rhinoplasty(
                 HUMP_FRONTAL_NARROWING_RATIO * reduction_fraction * scale_anchor,
                 sigma, "hump_reduction (frontal narrowing)",
             )
+            _record_coverage(coverage, "hump_reduction", a_px, 0.0)
             total_dx = _accumulate_pinch(
                 total_dx, landmarks,
                 DORSUM_WIDTH_LANDMARKS[0], DORSUM_WIDTH_LANDMARKS[1],
                 a_px, sigma, x_grid, y_grid,
             )
 
-    # --- 8) TIP WIDTH (bulbous tip -- bilateral pinch, frontal-only) ---
+    # --- 8) TIP WIDTH (bulbous tip) -- bilateral, BOTH views (v3.1).
+    # Was frontal-only. ---
     tip_width_pct = float(params.get("tip_width", 0.0))
-    if tip_width_pct and is_frontal:
-        a_pct, _ = _kinematic_strength("tip_width", tip_width_pct, view_type)
-        a_px = (a_pct / 100.0) * scale_anchor
-        sigma = TIP_WIDTH_SIGMA_RATIO_GM * scale_anchor
-        a_px = _gradient_safe_amplitude(a_px, sigma, "tip_width")
-        total_dx = _accumulate_pinch(
-            total_dx, landmarks,
-            TIP_WIDTH_LANDMARKS[0], TIP_WIDTH_LANDMARKS[1],
-            a_px, sigma, x_grid, y_grid,
+    if tip_width_pct:
+        total_dx = _accumulate_bilateral(
+            total_dx, landmarks, "tip_width", tip_width_pct,
+            scale_anchor, view_type,
+            frontal_pair=TIP_WIDTH_LANDMARKS,
+            profile_anchor_idx=PROFILE_LANDMARK_MAP["nose_tip"],
+            facing_sign=facing_sign, x_grid=x_grid, y_grid=y_grid,
+            coverage=coverage,
         )
 
     # --- 9) COLUMELLA LIFT (hanging columella) ---
@@ -2507,6 +2909,7 @@ def apply_rhinoplasty(
             a_px *= facing_sign
         total_dx = total_dx + a_px * weight
         total_dy = total_dy + b_px * weight
+        _record_coverage(coverage, "columella_lift", a_px, b_px)
 
     # --- 10) SUPRATIP BREAK (profile-only micro-concavity) ---
     supratip_break_pct = float(params.get("supratip_break", 0.0))
@@ -2521,6 +2924,7 @@ def apply_rhinoplasty(
         b_px = _gradient_safe_amplitude((b_pct / 100.0) * scale_anchor, sigma, "supratip_break")
         total_dx = total_dx + a_px * weight
         total_dy = total_dy + b_px * weight
+        _record_coverage(coverage, "supratip_break", a_px, b_px)
 
     # --- 11) ASYMMETRY / CROOKED NOSE CORRECTION ---
     asymmetry_pct = float(params.get("asymmetry_correction", 0.0))
@@ -2534,6 +2938,7 @@ def apply_rhinoplasty(
         )
         weight = _smooth_max_stack(stacked)  # FIX: see _smooth_max_stack docstring
         a_px = _gradient_safe_amplitude(a_px, sigma, "asymmetry_correction")
+        _record_coverage(coverage, "asymmetry_correction", a_px, 0.0)
         total_dx = total_dx + a_px * weight
 
 
@@ -2628,6 +3033,7 @@ def apply_rhinoplasty(
         )
 
     if diagnostics is not None:
+        diagnostics["coverage"] = coverage
         diagnostics["fold_guard"] = {
             "alpha": fold_alpha,
             "hump_alpha": hump_alpha,
@@ -3883,9 +4289,16 @@ import cv2
 import numpy as np
 import gradio as gr
 
-COMBINED_SLIDER_MAGNITUDE_SOFT_LIMIT = 12.0
-# See _build_geometry_params below. Sum of |value| across all 11 axes;
+COMBINED_SLIDER_MAGNITUDE_SOFT_LIMIT = 22.0
+# See _build_geometry_params below. Sum of |value| across the 10 non-hump axes;
 # informational only, never enforced.
+#
+# Raised from 12.0 in v3.1. With per-parameter ranges now averaging ~4.8 and ten
+# axes available, 12.0 fired on any moderately complete plan -- e.g. a routine
+# combination of alar 5 + tip width 4 + tip rotation 3 + columella 3 already
+# exceeded it. A threshold that trips on reasonable input trains the user to
+# dismiss it, which is worse than not having it. 22.0 is roughly half of the
+# theoretical maximum, so it now flags genuinely aggressive plans only.
 
 class RhinoplastyApp:
     def __init__(self) -> None:
@@ -4017,6 +4430,24 @@ class RhinoplastyApp:
             )
         except Exception as exc:
             raise gr.Error(f"Couldn't render the preview ({type(exc).__name__}: {exc}).")
+
+        view = state["view_type"]
+        report_lines = describe_parameter_coverage(params, report.get("coverage", {}), view)
+        if report_lines:
+            print(f"\n🔎 {view.upper()} — what each slider actually did:")
+            for line in report_lines:
+                print(line)
+            guard = report.get("fold_guard", {})
+            if guard.get("alpha", 1.0) < 1.0:
+                print(f"   (non-hump parameters scaled to {guard['alpha']:.0%} by the fold "
+                      f"guard; hump reduction kept at full strength)")
+            unexpected = [ln for ln in report_lines if "investigate" in ln]
+            if unexpected:
+                gr.Warning(
+                    f"{len(unexpected)} parameter(s) produced no effect on the {view} view "
+                    "and that is not explained by anatomy — see the console for which. "
+                    "This is a bug report, not a tuning issue."
+                )
 
         overlay_rgb: Optional[np.ndarray] = None
         dorsal = report.get("dorsal")
@@ -4292,31 +4723,50 @@ class RhinoplastyApp:
                             "combined values are more likely to produce visible "
                             "AI-inpainting artifacts in the final render."
                         )
+                        # v3.1: every range below is max_fold_free_slider_pct(param) --
+                        # the largest value that parameter's own sigma can render
+                        # without tearing. Previously every slider went to +/-6
+                        # regardless, so most of the upper range was unreachable and
+                        # got silently capped. Now the whole range is deliverable.
+                        _rng = max_fold_free_slider_pct
                         dorsum_height_slider = gr.Slider(
-                            minimum=-6.0, maximum=6.0, value=0, step=0.1, label="Dorsum Height",
-                            info="+ raises/lifts the bridge   ·   − lowers it (reduces a dorsal hump)",
+                            minimum=-_rng("dorsum_height"), maximum=_rng("dorsum_height"),
+                            value=0, step=0.1, label="Dorsum Height  (both views)",
+                            info="+ raises/lifts the bridge   ·   − lowers it. "
+                                 "To remove a hump use Dorsum Hump Reduction instead — "
+                                 "this slider moves the whole bridge, it does not flatten a hump.",
                         )
                         radix_depth_slider = gr.Slider(
-                            minimum=-6.0, maximum=6.0, value=0, step=0.1, label="Radix Depth",
-                            info="Forward/backward position of the nasal root, profile-only. "
-                                 "Verify +/− direction against a rendered preview before relying on it.",
+                            minimum=-_rng("radix_depth"), maximum=_rng("radix_depth"),
+                            value=0, step=0.1, label="Radix Depth  (PROFILE ONLY)",
+                            info="Forward/backward position of the nasal root. Sits on the "
+                                 "sagittal midline, so a frontal camera looks straight down "
+                                 "this axis and the frontal render correctly will not change. "
+                                 "Verify +/− direction against a rendered preview.",
                         )
                         dorsum_width_slider = gr.Slider(
-                            minimum=-6.0, maximum=6.0, value=0, step=0.1, label="Dorsum Width",
-                            info="+ narrows the bony bridge   ·   − widens it",
+                            minimum=-_rng("dorsum_width"), maximum=_rng("dorsum_width"),
+                            value=0, step=0.1, label="Dorsum Width  (both views)",
+                            info="+ narrows the bony bridge   ·   − widens it. "
+                                 "Strong in frontal, subtler in profile.",
                         )
                         alar_width_slider = gr.Slider(
-                            minimum=-6.0, maximum=6.0, value=0, step=0.1, label="Alar Base Width",
-                            info="+ narrows the nostril base   ·   − widens it",
+                            minimum=-_rng("alar_width"), maximum=_rng("alar_width"),
+                            value=0, step=0.1, label="Alar Base Width  (both views)",
+                            info="+ narrows the nostril base   ·   − widens it. "
+                                 "Strong in frontal, subtler in profile.",
                         )
                         tip_rotation_slider = gr.Slider(
-                            minimum=-6.0, maximum=6.0, value=0, step=0.1, label="Tip Rotation",
+                            minimum=-_rng("tip_rotation"), maximum=_rng("tip_rotation"),
+                            value=0, step=0.1, label="Tip Rotation  (both views)",
                             info="+ rotates the tip upward   ·   − rotates it downward",
                         )
                         tip_projection_slider = gr.Slider(
-                            minimum=-6.0, maximum=6.0, value=0, step=0.1, label="Tip Projection",
-                            info="Forward/backward tip projection (Goode-ratio style), profile-only. "
-                                 "Verify +/− direction against a rendered preview before relying on it.",
+                            minimum=-_rng("tip_projection"), maximum=_rng("tip_projection"),
+                            value=0, step=0.1, label="Tip Projection  (both views)",
+                            info="Forward/backward tip projection (Goode-ratio style). Mostly a "
+                                 "profile effect, with a small frontal foreshortening correlate. "
+                                 "Verify +/− direction against a rendered preview.",
                         )
                         # v3: RANGE AND MEANING CHANGED. This is now "what
                         # percentage of the hump the algorithm measured should
@@ -4336,24 +4786,35 @@ class RhinoplastyApp:
                                  "Measured from the traced silhouette, so 100 is safe.",
                         )
                         tip_width_slider = gr.Slider(
-                            minimum=-6.0, maximum=6.0, value=0.0, step=0.1, 
-                            label="Tip Width (Bulbous Tip)", 
-                            info="- جمع کردن نوک بینی‌های گوشتی و پهن (تمام‌رخ)"
+                            minimum=-_rng("tip_width"), maximum=_rng("tip_width"),
+                            value=0.0, step=0.1,
+                            label="Tip Width (Bulbous Tip)  (both views)",
+                            info="+ جمع کردن نوک بینی‌های گوشتی و پهن  ·  "
+                                 "+ narrows a bulbous tip. Strong in frontal, subtler in profile.",
                         )
                         columella_lift_slider = gr.Slider(
-                            minimum=-6.0, maximum=6.0, value=0.0, step=0.1, 
-                            label="Columella Lift", 
-                            info="+ رفع افتادگی و بالا کشیدن کلوملای زیر بینی"
+                            minimum=-_rng("columella_lift"), maximum=_rng("columella_lift"),
+                            value=0.0, step=0.1,
+                            label="Columella Lift  (both views)",
+                            info="+ رفع افتادگی و بالا کشیدن کلوملای زیر بینی  ·  "
+                                 "+ lifts a hanging columella.",
                         )
                         supratip_break_slider = gr.Slider(
-                            minimum=-6.0, maximum=6.0, value=0.0, step=0.1, 
-                            label="Supratip Break", 
-                            info="- ایجاد قوس ظریف و فانتزی بالای نوک بینی (نیم‌رخ)"
+                            minimum=-_rng("supratip_break"), maximum=_rng("supratip_break"),
+                            value=0.0, step=0.1,
+                            label="Supratip Break  (PROFILE effect)",
+                            info="ایجاد قوس ظریف بالای نوک بینی  ·  creates the small "
+                                 "concavity just above the tip. Narrow by design, so its "
+                                 "range is smaller than the other sliders.",
                         )
                         asymmetry_correction_slider = gr.Slider(
-                            minimum=-6.0, maximum=6.0, value=0.0, step=0.1, 
-                            label="Asymmetry Correction", 
-                            info="± اصلاح انحراف استخوان بینی به چپ یا راست (تمام‌رخ)"
+                            minimum=-_rng("asymmetry_correction"), maximum=_rng("asymmetry_correction"),
+                            value=0.0, step=0.1,
+                            label="Asymmetry Correction  (FRONTAL ONLY)",
+                            info="± اصلاح انحراف استخوان بینی به چپ یا راست  ·  corrects a "
+                                 "left/right deviation. This is a pure sideways shift about the "
+                                 "midline, which a true lateral camera looks straight down — the "
+                                 "profile render correctly will not change.",
                         )
 
 
