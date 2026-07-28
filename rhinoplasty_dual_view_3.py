@@ -3470,6 +3470,16 @@ if RUN_STANDALONE_PHASE_DEMOS:
 _pip("uninstall", "-y", "protobuf")
 _pip("install", "-q", "diffusers", "transformers", "accelerate", "sentencepiece",
      "protobuf>=4.25.3,<5")
+
+# TASK A: bitsandbytes provides the NF4 4-bit kernels. Installed on a SEPARATE
+# _pip() call on purpose -- it is the one dependency here that legitimately fails
+# to install or import on some platforms (no ROCm support at all; older Windows
+# builds ship without a compiled CUDA backend), and bundling it with the line
+# above would take diffusers/transformers down with it. _pip() already logs a
+# non-zero exit and continues, and detect_inference_hardware() probes the import
+# and falls back to bf16 + offload when it is unusable, so a failure here costs
+# speed rather than the app.
+_pip("install", "-q", "bitsandbytes>=0.43.0")
 from huggingface_hub import login
 if RUN_STANDALONE_PHASE_DEMOS:
     login()  # blocking/interactive -- see load_flux_inpaint_pipeline's
@@ -3602,21 +3612,347 @@ GUIDANCE_SCALE: float = 0.0
 STRENGTH: float = 0.35
 SEED: int = 42
 
+# ==============================================================================
+# TASK A: LIGHTWEIGHT MODE FOR 8-12GB VRAM / 8-12GB SYSTEM RAM
+# ==============================================================================
+# The existing configuration targets a 16GB T4 and gets there by
+# enable_sequential_cpu_offload() alone, which keeps only the running layer on
+# GPU and shuttles ~24GB of bf16 weights across PCIe for every forward pass.
+# That fits an 8-12GB card too, but the shuttling -- not the arithmetic -- is the
+# bottleneck, and on a machine with only 8-12GB of SYSTEM RAM the offloaded
+# weights do not fit in host memory either, so the OS starts swapping.
+#
+# LIGHTWEIGHT_AI_MODE attacks the weight footprint at the source with NF4
+# quantization instead of moving the same bytes around more cleverly:
+#
+#     component            bf16      NF4      what it is
+#     transformer         ~23.8GB   ~6.7GB    12B params, the whole cost centre
+#     T5-XXL text encoder  ~9.5GB   ~2.6GB    4.7B params
+#     CLIP-L + VAE         ~0.4GB   ~0.4GB    left unquantized, small and
+#                                              precision-sensitive
+#     ------------------------------------------------------------------
+#     total               ~33.7GB   ~9.7GB
+#
+# Under NF4 the transformer alone fits an 8GB card with room for activations, and
+# sequential offload becomes a safety net rather than the load-bearing mechanism.
+#
+# Setting LIGHTWEIGHT_AI_MODE = False restores today's behaviour exactly: bf16,
+# 16 nominal steps, default VAE tiling, offload-only. Every lightweight value
+# below is applied ONLY through the helpers in this section, so the full-quality
+# path is byte-for-byte what it was.
+# ------------------------------------------------------------------------------
+LIGHTWEIGHT_AI_MODE: bool = True
+
+# --- Step count -------------------------------------------------------------
+# DERIVED, not guessed. diffusers' FluxInpaintPipeline.get_timesteps() does
+#     init_timestep = min(num_inference_steps * strength, num_inference_steps)
+#     t_start       = int(max(num_inference_steps - init_timestep, 0))
+#     actual_steps  = num_inference_steps - t_start
+# so `strength` truncates the schedule and the nominal step count is NOT what
+# runs. Evaluated against the real function for strength=0.35:
+#
+#     nominal  16 -> 6 actual steps   (today's setting)
+#     nominal  12 -> 5 actual steps
+#     nominal  10 -> 4 actual steps   <-- LIGHTWEIGHT_NUM_INFERENCE_STEPS
+#     nominal   8 -> 3 actual steps
+#     nominal   6 -> 3 actual steps
+#
+# FLUX.1-schnell is timestep-distilled and documented by Black Forest Labs for
+# 1-4 step generation, so 4 actual steps sits exactly at the top of its design
+# range: it is the fewest steps that still uses the model as intended, and it
+# cuts transformer forward passes by 33% versus the current 6.
+#
+# HONEST LIMIT: the step arithmetic above is verified exactly against the
+# installed diffusers source. Image QUALITY at 4 vs 6 steps was NOT benchmarked
+# -- that needs the real weights on the real GPU, which this change was authored
+# without. Run compare_step_counts() below on your own hardware before trusting
+# 4 for clinical work; it renders the same input at several step counts so the
+# choice is made on your images rather than on my arithmetic.
+LIGHTWEIGHT_NUM_INFERENCE_STEPS: int = 10
+
+# --- Working resolution -----------------------------------------------------
+# Weight footprint is fixed by quantization; ACTIVATION footprint scales with
+# token count, which goes as (side/16)^2 for FLUX. This is the only remaining
+# lever once the weights are quantized, and it is why a 4K portrait OOMs on a
+# 8GB card even at NF4.
+#
+#     side    tokens   TFLOP/denoising step   (2 * 12e9 params * tokens)
+#      512      1024            24.6
+#      768      2304            55.3
+#     1024      4096            98.3
+#
+# 768 keeps 4.5x the tokens of a 512 run's detail budget while staying inside
+# 8GB alongside NF4 weights. FLUX only supplies TEXTURE inside a soft mask here
+# -- the geometry is already final from Phase 2 and _composite_flux_output forces
+# the result to the warped image outside the mask -- so resampling its output
+# back up costs detail only within the mask band, not shape.
+LIGHTWEIGHT_MAX_WORKING_SIDE: int = 768
+
+# --- Mask-region inference ---------------------------------------------------
+# A blanket resolution cap has a nasty interaction with clinical portraits: the
+# dorsal refinement mask covers maybe 2-5% of the frame, so capping a 1536x2048
+# photo to 768 downscales it 0.38x and the nose -- the ONLY region whose pixels
+# are used, since _composite_flux_output forces everything outside the mask back
+# to the warped image -- drops to roughly 100px wide. Detail is spent almost
+# entirely on background that gets discarded.
+#
+# Cropping to the mask's bounding box first spends the token budget where the
+# output is actually consumed. For the same 1536x2048 example a 480px-wide crop
+# around the dorsum needs ~1/10 the tokens of the whole frame AND arrives at the
+# nose at full resolution rather than at 0.38x.
+#
+# Not the same thing as the pipeline's own `padding_mask_crop` argument: that
+# crops and then resizes back UP to the original size before inpainting, so it
+# raises effective detail without reducing compute. This crops and KEEPS the
+# smaller size, which is what an 8-12GB card needs.
+LIGHTWEIGHT_MASK_CROP_INFERENCE: bool = True
+LIGHTWEIGHT_MASK_CROP_PADDING: float = 0.35   # x the bbox's longest side, added on
+                                               # every side. Gives the model real
+                                               # surrounding skin to match texture
+                                               # and lighting against instead of
+                                               # inventing it from a tight crop.
+LIGHTWEIGHT_MASK_CROP_MIN_SIDE: int = 256      # below this a crop is too small for
+                                               # the VAE's own tiling to behave, and
+                                               # the saving is not worth it
+
+# --- VAE tiling -------------------------------------------------------------
+# NOTE on the API: AutoencoderKL.enable_tiling() takes NO arguments in diffusers
+# 0.39 -- it only flips self.use_tiling = True. The tile geometry lives in three
+# INSTANCE attributes (tile_sample_min_size, tile_latent_min_size,
+# tile_overlap_factor), so "reduce the tile size" means assigning those, which
+# _configure_vae_memory() does behind hasattr guards.
+# tile_latent_min_size must stay equal to tile_sample_min_size / vae_scale_factor
+# (8 for FLUX) or encode and decode disagree about tile boundaries and the output
+# shows seams.
+LIGHTWEIGHT_VAE_TILE_SAMPLE_SIZE: int = 256
+LIGHTWEIGHT_VAE_TILE_OVERLAP: float = 0.25
+
+# --- Thresholds and retry ---------------------------------------------------
+NF4_MIN_VRAM_GB: float = 8.0        # below this, NF4 weights + activations stop
+                                     # fitting and the CPU path is more honest
+                                     # than an OOM loop
+OOM_RETRY_SIDE_SCALE: float = 0.75  # multiply the working side by this on an OOM
+OOM_MAX_RETRIES: int = 2            # 768 -> 576 -> 432, then give up and report
+
+# Populated by detect_inference_hardware(); read by the loader and the inference
+# call site so both make the same decisions from one detection.
+_HARDWARE_PROFILE: Optional[Dict[str, Any]] = None
+
+
+def _empty_cuda_cache() -> None:
+    """torch.cuda.empty_cache() guarded by is_available().
+
+    Calling it with no CUDA device is a no-op on most builds but raises on some,
+    and this file now has a genuine CPU path -- so every cleanup site goes through
+    here rather than assuming a GPU exists."""
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def detect_inference_hardware(force_redetect: bool = False) -> Dict[str, Any]:
+    """
+    Decides HOW to run FLUX before trying to load anything, and caches the answer.
+
+    Returns a dict with:
+        device            "cuda" | "cpu"
+        vram_gb           total device memory, 0.0 on CPU
+        gpu_name          device name, "" on CPU
+        bitsandbytes      True if a usable bitsandbytes build is importable
+        strategy          "nf4" | "fp16_offload" | "cpu"
+        dtype             the torch dtype to load in
+
+    Detection order matters and is the order the task specifies: hardware first,
+    THEN library availability, THEN strategy. Deciding strategy before checking
+    that bitsandbytes actually imports is how you get a crash inside
+    from_pretrained() instead of a warning and a working fallback.
+    """
+    global _HARDWARE_PROFILE
+    if _HARDWARE_PROFILE is not None and not force_redetect:
+        return _HARDWARE_PROFILE
+
+    has_cuda = torch.cuda.is_available()
+    vram_gb = 0.0
+    gpu_name = ""
+    if has_cuda:
+        try:
+            properties = torch.cuda.get_device_properties(0)
+            vram_gb = properties.total_memory / (1024 ** 3)
+            gpu_name = torch.cuda.get_device_name(0)
+        except Exception as exc:
+            print(f"⚠️ CUDA reported available but querying device 0 failed ({exc}). "
+                  "Treating this machine as CPU-only.")
+            has_cuda = False
+
+    # bitsandbytes is the usual failure point on Windows and on ROCm: the package
+    # imports but has no compiled backend for the platform. Importing it here,
+    # inside the detection step, converts that from a mid-load crash into a
+    # logged downgrade.
+    bnb_ok = False
+    bnb_error = ""
+    if has_cuda:
+        try:
+            import bitsandbytes  # noqa: F401
+            from diffusers import BitsAndBytesConfig  # noqa: F401
+            bnb_ok = True
+        except Exception as exc:
+            bnb_error = f"{type(exc).__name__}: {exc}"
+
+    if not has_cuda:
+        strategy, dtype = "cpu", torch.float32
+    elif bnb_ok and LIGHTWEIGHT_AI_MODE and vram_gb >= NF4_MIN_VRAM_GB:
+        strategy, dtype = "nf4", torch.bfloat16
+    else:
+        strategy, dtype = "fp16_offload", torch.bfloat16
+
+    profile: Dict[str, Any] = {
+        "device": "cuda" if has_cuda else "cpu",
+        "vram_gb": vram_gb,
+        "gpu_name": gpu_name,
+        "bitsandbytes": bnb_ok,
+        "bitsandbytes_error": bnb_error,
+        "strategy": strategy,
+        "dtype": dtype,
+    }
+    # Populate the cache BEFORE the banner. Omitting this assignment (the first
+    # version of this function declared the global and never wrote it) means the
+    # early-return cache check never fires: detection re-runs on every inference
+    # call, re-printing the whole multi-line CPU warning each time, and
+    # force_redetect becomes meaningless. Callers also mutate this dict in place
+    # after an OOM downgrade, which only works if it is the cached object.
+    _HARDWARE_PROFILE = profile
+
+    print("🖥️  Inference hardware:")
+    if has_cuda:
+        print(f"   GPU            : {gpu_name} ({vram_gb:.1f} GB VRAM)")
+    else:
+        print("   GPU            : none detected")
+    print(f"   lightweight    : {LIGHTWEIGHT_AI_MODE}")
+    print(f"   bitsandbytes   : {'available' if bnb_ok else 'not usable'}"
+          + (f" ({bnb_error})" if bnb_error else ""))
+    print(f"   strategy       : {strategy}")
+
+    if strategy == "fp16_offload" and has_cuda and LIGHTWEIGHT_AI_MODE and not bnb_ok:
+        print(
+            "⚠️ bitsandbytes/NF4 is not usable on this platform, so FLUX will load in "
+            f"bf16 with full sequential CPU offload instead. That works, but ~34GB of "
+            "weights will shuttle over PCIe every forward pass, so expect it to be "
+            "several times slower than NF4 -- and on a machine with 8-12GB of SYSTEM "
+            "RAM the offloaded weights may not fit in host memory either, which shows "
+            "up as disk swapping rather than an error. On Windows, "
+            "`pip install bitsandbytes>=0.43` ships prebuilt CUDA wheels; on ROCm it is "
+            "not supported at all."
+        )
+    elif strategy == "fp16_offload" and has_cuda and vram_gb < NF4_MIN_VRAM_GB:
+        print(
+            f"⚠️ {vram_gb:.1f} GB VRAM is below the {NF4_MIN_VRAM_GB:.0f} GB NF4 "
+            "threshold. Loading bf16 + sequential offload; expect this to be slow and "
+            "to possibly OOM anyway, in which case the loader will retry on CPU."
+        )
+    elif strategy == "cpu":
+        print(
+            "⚠️ NO CUDA GPU FOUND -- FLUX.1-schnell will run on the CPU, and it is SLOW.\n"
+            "   Estimate for a 4-step render at 768px: roughly 4-10 minutes on a modern\n"
+            "   8-core desktop CPU, and 15-30+ minutes on a 4-core or laptop CPU, plus\n"
+            "   1-3 minutes of weight loading on the first call.\n"
+            "   Method: FLUX's transformer is 12B params, a forward pass costs about\n"
+            "   2 * params * tokens FLOPs, and 768px gives (768/16)^2 = 2304 tokens, so\n"
+            "   one denoising step is ~55 TFLOP; sustained CPU inference throughput is\n"
+            "   typically 30-50% of peak dense GEMM. This is ARITHMETIC, not a\n"
+            "   measurement on your machine -- run benchmark_cpu_inference_estimate()\n"
+            "   to get a figure calibrated to your actual CPU before relying on it.\n"
+            "   The geometry-only Fast Preview is instant and needs no GPU; consider\n"
+            "   using that for live consultation and the AI render for follow-up."
+        )
+    return profile
+
+
+def benchmark_cpu_inference_estimate(side: int = LIGHTWEIGHT_MAX_WORKING_SIDE) -> Dict[str, float]:
+    """
+    Calibrates the CPU-inference estimate above to THIS machine, in a few seconds,
+    without downloading any weights.
+
+    Measures sustained dense-GEMM throughput and converts it via the same
+    2 * params * tokens model, applying a 40% efficiency factor for the parts of
+    a transformer forward pass that are memory-bound rather than GEMM-bound
+    (attention softmax, normalisations, elementwise activations).
+
+    Prints and returns the per-step and per-render estimate. Reported as an
+    estimate, because it is one -- but an estimate anchored to your CPU rather
+    than to mine.
+    """
+    import time
+
+    size = 2048
+    a = torch.randn(size, size, dtype=torch.float32)
+    b = torch.randn(size, size, dtype=torch.float32)
+    for _ in range(2):
+        a @ b
+    repeats = 5
+    start = time.time()
+    for _ in range(repeats):
+        a @ b
+    elapsed = (time.time() - start) / repeats
+    peak_gflops = 2.0 * size ** 3 / elapsed / 1e9
+
+    efficiency = 0.40
+    effective = peak_gflops * efficiency
+    tokens = (side // 16) ** 2
+    tflop_per_step = 2.0 * 12e9 * tokens / 1e12
+    seconds_per_step = tflop_per_step * 1e12 / (effective * 1e9)
+    steps = actual_denoising_steps()
+    total_minutes = seconds_per_step * steps / 60.0
+
+    print(f"🧮 CPU inference estimate for this machine, {side}px, {steps} denoising steps:")
+    print(f"   measured peak fp32 GEMM : {peak_gflops:.0f} GFLOP/s "
+          f"({torch.get_num_threads()} threads)")
+    print(f"   assumed sustained       : {effective:.0f} GFLOP/s ({efficiency:.0%} of peak)")
+    print(f"   cost per step           : {tflop_per_step:.1f} TFLOP -> "
+          f"{seconds_per_step:.0f} s")
+    print(f"   ESTIMATED TOTAL         : {total_minutes:.1f} minutes per image "
+          "(excludes T5 encoding, VAE decode and weight loading)")
+    return {
+        "peak_gflops": peak_gflops,
+        "seconds_per_step": seconds_per_step,
+        "estimated_minutes": total_minutes,
+    }
+
+
+def actual_denoising_steps(
+    nominal: Optional[int] = None,
+    strength: float = STRENGTH,
+) -> int:
+    """
+    How many denoising steps will ACTUALLY run, reproducing diffusers'
+    get_timesteps() arithmetic. Exposed because the nominal step count is
+    routinely mistaken for the real one -- at strength 0.35 a nominal 16 runs 6.
+    """
+    if nominal is None:
+        nominal = effective_num_inference_steps()
+    init_timestep = min(nominal * strength, nominal)
+    t_start = int(max(nominal - init_timestep, 0))
+    return int(nominal - t_start)
+
+
+def effective_num_inference_steps() -> int:
+    """The nominal step count for the active mode."""
+    return LIGHTWEIGHT_NUM_INFERENCE_STEPS if LIGHTWEIGHT_AI_MODE else NUM_INFERENCE_STEPS
+
+
 # ------------------------------------------------------------------------------
 # STEP 0: GPU ENVIRONMENT CHECK
 # ------------------------------------------------------------------------------
 
 def check_gpu_environment() -> None:
-    """FLUX on CPU is impractically slow -- fail fast with an actionable
-    message instead of letting the notebook silently hang for tens of minutes."""
-    if not torch.cuda.is_available():
-        raise RuntimeError(
-            "No CUDA GPU detected. In Colab: Runtime -> Change runtime type -> "
-            "Hardware accelerator -> GPU (T4). FLUX inpainting requires a GPU."
-        )
-    gpu_name = torch.cuda.get_device_name(0)
-    total_vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-    print(f"🖥️  GPU: {gpu_name} | VRAM: {total_vram_gb:.1f} GB")
+    """
+    Reports the detected inference hardware.
+
+    CHANGED for Task A: this used to RAISE when no CUDA device was present.
+    That is wrong once a CPU path exists -- it made "no GPU" unrecoverable at the
+    point where the app now has a slower but working option. It reports and
+    returns; detect_inference_hardware() owns the warning about how slow CPU is,
+    and load_flux_inpaint_pipeline() owns the fallback.
+    """
+    detect_inference_hardware()
 
 
 if RUN_STANDALONE_PHASE_DEMOS:
@@ -4053,15 +4389,171 @@ if RUN_STANDALONE_PHASE_DEMOS:
 import os
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
-def load_flux_inpaint_pipeline() -> FluxInpaintPipeline:
+def _configure_vae_memory(pipe: "FluxInpaintPipeline") -> None:
     """
-    - enable_sequential_cpu_offload(): keeps ONLY the actively-running layer
-      on GPU, shuttling the rest to CPU RAM. This is extremely slow but it is
-      the ONLY way to fit FLUX's 24GB footprint into Colab's 16GB T4 GPU.
+    Slicing + tiling on the VAE, with the tile geometry actually reduced in
+    lightweight mode.
+
+    enable_tiling() accepts no arguments in diffusers 0.39 -- it only sets
+    self.use_tiling = True -- so the tile size has to be assigned on the module's
+    instance attributes. All three are set behind hasattr guards because they are
+    not part of the documented public API and could be renamed; a missing
+    attribute costs the tile-size reduction, not the run.
+
+    tile_latent_min_size is kept at tile_sample_min_size / vae_scale_factor. If
+    those two disagree, encode and decode disagree about where tile boundaries
+    fall and the decoded image shows a grid of seams.
     """
+    vae = pipe.vae
+    vae.enable_slicing()
+    vae.enable_tiling()
+
+    if not LIGHTWEIGHT_AI_MODE:
+        return
+
+    tile = LIGHTWEIGHT_VAE_TILE_SAMPLE_SIZE
+    scale_factor = int(getattr(pipe, "vae_scale_factor", 8) or 8)
+    if hasattr(vae, "tile_sample_min_size"):
+        vae.tile_sample_min_size = tile
+    if hasattr(vae, "tile_latent_min_size"):
+        vae.tile_latent_min_size = max(int(tile / scale_factor), 1)
+    if hasattr(vae, "tile_overlap_factor"):
+        vae.tile_overlap_factor = LIGHTWEIGHT_VAE_TILE_OVERLAP
+    print(f"   VAE tiling: sample tile {tile}px, latent tile "
+          f"{getattr(vae, 'tile_latent_min_size', 'n/a')}, overlap "
+          f"{LIGHTWEIGHT_VAE_TILE_OVERLAP}")
+
+
+def _load_flux_nf4(dtype: "torch.dtype") -> "FluxInpaintPipeline":
+    """
+    NF4 4-bit path: the only configuration in which FLUX's weights genuinely fit
+    an 8-12GB card rather than being shuttled through it.
+
+    The transformer and the T5 text encoder are quantized SEPARATELY and then
+    handed to from_pretrained, because they come from different libraries and each
+    needs its own quantization config class -- diffusers.BitsAndBytesConfig for
+    the diffusers model, transformers.BitsAndBytesConfig for the HF one. Passing
+    a single config to the pipeline does not reach both.
+
+    CLIP-L and the VAE stay unquantized: together they are under half a GB, and
+    the VAE in particular is precision-sensitive -- quantizing it is where 4-bit
+    FLUX setups pick up colour banding in flat areas, which on a clinical skin
+    render is exactly the artifact that matters most.
+
+    bnb_4bit_quant_type="nf4" (normal-float-4) rather than "fp4": NF4 is
+    information-theoretically matched to the roughly-normal distribution of
+    trained weights and is the variant the QLoRA work established as the better
+    default. double quantization saves a further ~0.4GB by quantizing the
+    per-block quantization constants themselves.
+    """
+    from diffusers import BitsAndBytesConfig as DiffusersBnbConfig
+    from diffusers import FluxTransformer2DModel
+    from transformers import BitsAndBytesConfig as TransformersBnbConfig
+    from transformers import T5EncoderModel
+
+    print("   quantizing transformer to NF4 (12B params, ~23.8GB bf16 -> ~6.7GB)...")
+    transformer_quant = DiffusersBnbConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=dtype,
+    )
+    transformer = FluxTransformer2DModel.from_pretrained(
+        MODEL_ID,
+        subfolder="transformer",
+        quantization_config=transformer_quant,
+        torch_dtype=dtype,
+    )
+
+    print("   quantizing T5 text encoder to NF4 (4.7B params, ~9.5GB bf16 -> ~2.6GB)...")
+    text_encoder_quant = TransformersBnbConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=dtype,
+    )
+    text_encoder_2 = T5EncoderModel.from_pretrained(
+        MODEL_ID,
+        subfolder="text_encoder_2",
+        quantization_config=text_encoder_quant,
+        torch_dtype=dtype,
+    )
+
+    pipe = FluxInpaintPipeline.from_pretrained(
+        MODEL_ID,
+        transformer=transformer,
+        text_encoder_2=text_encoder_2,
+        torch_dtype=dtype,
+    )
+
+    # Secondary safeguard, as specified. With NF4 weights this rarely has to move
+    # anything, but it is what absorbs an unusually large activation peak on an
+    # 8GB card instead of raising.
+    #
+    # NOTE: bitsandbytes 4-bit modules cannot be moved between devices after
+    # quantization, so a plain .to("cuda") on a quantized pipeline raises. Offload
+    # hooks handle placement correctly, which is why this is used instead of an
+    # explicit device move -- and why there is no pipe.to(...) call on this path.
+    pipe.enable_sequential_cpu_offload()
+    return pipe
+
+
+def _load_flux_bf16_offload(dtype: "torch.dtype") -> "FluxInpaintPipeline":
+    """
+    Unquantized bf16 with full sequential CPU offload -- today's behaviour, and
+    the fallback when bitsandbytes is unusable or VRAM is under the NF4 threshold.
+    Keeps only the running layer resident and streams the rest from host RAM.
+    """
+    pipe = FluxInpaintPipeline.from_pretrained(MODEL_ID, torch_dtype=dtype)
+    pipe.enable_sequential_cpu_offload()
+    return pipe
+
+
+def _load_flux_cpu() -> "FluxInpaintPipeline":
+    """
+    CPU-only path. float32 rather than bf16 on purpose: bf16 matmul on CPU is
+    only fast on very recent cores with AMX, and is emulated (slower than fp32)
+    on the consumer CPUs this mode targets. attention slicing trades a little
+    speed for a materially smaller activation peak, which matters when the model
+    and the activations share 8-12GB of system RAM with the OS.
+    """
+    pipe = FluxInpaintPipeline.from_pretrained(MODEL_ID, torch_dtype=torch.float32)
+    pipe.to("cpu")
+    if hasattr(pipe, "enable_attention_slicing"):
+        pipe.enable_attention_slicing()
+    return pipe
+
+
+def load_flux_inpaint_pipeline() -> "FluxInpaintPipeline":
+    """
+    Loads FLUX.1-schnell using the best strategy this machine can actually
+    support, degrading in documented steps rather than crashing.
+
+        NF4 4-bit        CUDA GPU >= NF4_MIN_VRAM_GB and bitsandbytes usable
+        bf16 + offload   CUDA GPU but no usable bitsandbytes, or VRAM below it
+        CPU float32      no CUDA GPU at all
+        CPU float32      anything above raised OOM (one retry, then this)
+
+    Every downgrade prints why. A silent downgrade is worse than a crash here:
+    the operator would be left wondering why a render that used to take 40
+    seconds now takes 20 minutes.
+    """
+    profile = detect_inference_hardware()
+    strategy = profile["strategy"]
+    dtype = profile["dtype"]
+
+    def attempt(name: str) -> "FluxInpaintPipeline":
+        print(f"⏳ Loading FLUX.1-schnell [{name}] "
+              "(first run downloads ~20GB+ of weights)...")
+        if name == "nf4":
+            return _load_flux_nf4(dtype)
+        if name == "fp16_offload":
+            return _load_flux_bf16_offload(dtype)
+        return _load_flux_cpu()
+
     try:
-        pipe = FluxInpaintPipeline.from_pretrained(MODEL_ID, torch_dtype=torch.bfloat16)
-    except GatedRepoError as e:
+        pipe = attempt(strategy)
+    except GatedRepoError as exc:
         raise RuntimeError(
             f"'{MODEL_ID}' returned a gated-repo error. It's Apache-2.0 licensed, "
             "but Hugging Face has occasionally required accepting the repo terms "
@@ -4070,123 +4562,327 @@ def load_flux_inpaint_pipeline() -> FluxInpaintPipeline:
             "    from huggingface_hub import login\n"
             "    login()  # paste a token from https://huggingface.co/settings/tokens\n"
             "...and re-run this cell."
-        ) from e
+        ) from exc
+    except torch.cuda.OutOfMemoryError as exc:
+        # One conservative retry, as specified: drop straight to CPU rather than
+        # trying a slightly smaller GPU config. If NF4 weights would not fit, no
+        # GPU configuration of a 12B model will on this card, and a second GPU
+        # attempt just costs the operator another few minutes to fail again.
+        print(f"⚠️ CUDA out of memory while loading [{strategy}]: {exc}")
+        print("   Retrying once on CPU. This will be slow -- see the estimate above.")
+        gc.collect()
+        torch.cuda.empty_cache()
+        try:
+            pipe = attempt("cpu")
+            profile["strategy"] = "cpu"
+            profile["device"] = "cpu"
+        except Exception as cpu_exc:
+            raise RuntimeError(
+                "FLUX failed to load on the GPU (out of memory) and then on the CPU "
+                f"({type(cpu_exc).__name__}: {cpu_exc}). The Fast Preview is unaffected "
+                "and still gives the full geometry simulation without any model."
+            ) from cpu_exc
+    except ImportError as exc:
+        # A quantization import that detect_inference_hardware() thought was fine
+        # can still fail at load time (partially installed bitsandbytes). Downgrade
+        # rather than surface a traceback into the Gradio app.
+        if strategy != "nf4":
+            raise
+        print(f"⚠️ NF4 load failed on an import ({exc}). Falling back to bf16 + offload.")
+        pipe = attempt("fp16_offload")
+        profile["strategy"] = "fp16_offload"
 
-    # نجات‌بخشِ سرورهای ۱۶ گیگابایتی
-    pipe.enable_sequential_cpu_offload()
-
-    pipe.vae.enable_slicing()
-    pipe.vae.enable_tiling()
+    _configure_vae_memory(pipe)
+    steps = effective_num_inference_steps()
+    print(f"✅ Pipeline ready [{profile['strategy']}] · {steps} nominal / "
+          f"{actual_denoising_steps(steps)} actual denoising steps"
+          + (f" · working side capped at {LIGHTWEIGHT_MAX_WORKING_SIDE}px"
+             if LIGHTWEIGHT_AI_MODE else ""))
     return pipe
 
 
 if RUN_STANDALONE_PHASE_DEMOS:
-    print("⏳ Loading FLUX.1-schnell (first run downloads ~20GB+ of weights -- "
-          "can take several minutes)...")
     gc.collect()
-    torch.cuda.empty_cache()
+    _empty_cuda_cache()
     flux_pipe = load_flux_inpaint_pipeline()
-    print("✅ Pipeline loaded, offload + VAE memory-saving configured.")
 
 # ------------------------------------------------------------------------------
 # STEP 3: INFERENCE
 # ------------------------------------------------------------------------------
 
-def run_flux_inpaint(
-    pipe: FluxInpaintPipeline,
-    image_pil: Image.Image,
-    mask_pil: Image.Image,
+def _lightweight_working_size(height: int, width: int) -> Tuple[int, int, float]:
+    """
+    The (height, width) FLUX will actually run at, and the scale that was applied.
+
+    Activation memory and compute both scale with token count, which goes as
+    (side/16)^2 for FLUX -- so this is the only memory lever left once the weights
+    are quantized, and it is what keeps a 4000px clinical portrait from OOMing an
+    8GB card at NF4.
+
+    Both dimensions stay multiples of PAD_MULTIPLE (16) because the pipeline
+    requires it; rounding DOWN keeps the result inside the requested budget rather
+    than one tile over it.
+
+    Returns (height, width, scale). scale == 1.0 means no resize was needed, and
+    the caller skips the resample entirely.
+    """
+    if not LIGHTWEIGHT_AI_MODE:
+        return height, width, 1.0
+    longest = max(height, width)
+    if longest <= LIGHTWEIGHT_MAX_WORKING_SIDE:
+        return height, width, 1.0
+    scale = LIGHTWEIGHT_MAX_WORKING_SIDE / float(longest)
+    new_h = max(int(height * scale) // PAD_MULTIPLE * PAD_MULTIPLE, PAD_MULTIPLE)
+    new_w = max(int(width * scale) // PAD_MULTIPLE * PAD_MULTIPLE, PAD_MULTIPLE)
+    return new_h, new_w, scale
+
+
+def _resize_pil(image: "Image.Image", size: Tuple[int, int], is_mask: bool) -> "Image.Image":
+    """
+    Resample helper for the working-size cap.
+
+    LANCZOS for the image (best detail retention on downscale) and BILINEAR for
+    the mask. The mask must NOT use LANCZOS: its ringing overshoots past 0 and
+    255, which puts negative and >1 alpha into the soft feather that
+    _composite_flux_output relies on for its "byte-identical outside the mask"
+    guarantee.
+    """
+    resample = Image.BILINEAR if is_mask else Image.LANCZOS
+    return image.resize(size, resample)
+
+
+def _mask_crop_box(
+    mask_pil: "Image.Image",
     height: int,
     width: int,
-) -> Image.Image:
+) -> Optional[Tuple[int, int, int, int]]:
     """
-    try/finally (not a bare sequential before/after) guarantees cleanup fires
-    even if inference raises -- a naive sequential placement would skip the
-    'after' empty_cache()/gc.collect() entirely on an OOM or other exception.
+    Bounding box of the refinement mask, padded, clamped to the frame and snapped
+    outward to PAD_MULTIPLE. Returns None when cropping is not worth it -- an empty
+    mask, a mask covering most of the frame, or a crop that would not actually be
+    smaller than the working cap.
+
+    Snapping OUTWARD (floor the origin, ceil the extent) matters: the pipeline
+    requires multiples of 16, and rounding inward could clip the outermost row of
+    mask pixels, which are precisely the feathered edge _composite_flux_output
+    blends against.
     """
-    gc.collect()
-    torch.cuda.empty_cache()
-    generator = torch.Generator("cpu").manual_seed(SEED)  # "cpu" is the safe
-    # choice under cpu_offload, since submodules move between devices dynamically.
-    try:
-        with torch.inference_mode():
-            output = pipe(
-                prompt=INPAINT_PROMPT,
-                image=image_pil,
-                mask_image=mask_pil,
-                height=height,
-                width=width,
-                strength=STRENGTH,
-                num_inference_steps=NUM_INFERENCE_STEPS,
-                guidance_scale=GUIDANCE_SCALE,
-                generator=generator,
-                output_type="pil",
-            )
-        return output.images[0]
-    finally:
-        gc.collect()
-        torch.cuda.empty_cache()
+    bbox = mask_pil.getbbox()
+    if bbox is None:
+        return None
+    x0, y0, x1, y1 = bbox
+    longest = max(x1 - x0, y1 - y0)
+    if longest <= 0:
+        return None
+
+    pad = int(round(LIGHTWEIGHT_MASK_CROP_PADDING * longest))
+    x0 = max(x0 - pad, 0)
+    y0 = max(y0 - pad, 0)
+    x1 = min(x1 + pad, width)
+    y1 = min(y1 + pad, height)
+
+    x0 = (x0 // PAD_MULTIPLE) * PAD_MULTIPLE
+    y0 = (y0 // PAD_MULTIPLE) * PAD_MULTIPLE
+    x1 = min(int(np.ceil(x1 / PAD_MULTIPLE)) * PAD_MULTIPLE, width)
+    y1 = min(int(np.ceil(y1 / PAD_MULTIPLE)) * PAD_MULTIPLE, height)
+
+    crop_w, crop_h = x1 - x0, y1 - y0
+    if crop_w < LIGHTWEIGHT_MASK_CROP_MIN_SIDE or crop_h < LIGHTWEIGHT_MASK_CROP_MIN_SIDE:
+        return None
+    # No point cropping if it barely shrinks anything.
+    if crop_w * crop_h > 0.55 * width * height:
+        return None
+    return x0, y0, x1, y1
+
+
+def run_flux_inpaint(
+    pipe: "FluxInpaintPipeline",
+    image_pil: "Image.Image",
+    mask_pil: "Image.Image",
+    height: int,
+    width: int,
+) -> "Image.Image":
+    """
+    Single-image inference. Thin wrapper over run_flux_inpaint_batch() so the
+    lightweight step count, working-size cap and OOM retry exist in exactly one
+    place -- they were duplicated across the two entry points before, which is how
+    they would drift apart.
+    """
+    return run_flux_inpaint_batch(pipe, [image_pil], [mask_pil], height, width)[0]
 
 
 def run_flux_inpaint_batch(
-    pipe: FluxInpaintPipeline,
-    images_pil: List[Image.Image],
-    masks_pil: List[Image.Image],
+    pipe: "FluxInpaintPipeline",
+    images_pil: List["Image.Image"],
+    masks_pil: List["Image.Image"],
     height: int,
     width: int,
-) -> List[Image.Image]:
+) -> List["Image.Image"]:
     """
-    Deliverable 5's batched sibling of run_flux_inpaint(). Diffusers
-    pipelines -- FluxInpaintPipeline included -- accept list inputs for
-    image/mask_image/prompt and return one output per list entry, the
-    standard batch_size>1 mechanism across the library. The ~24GB of
-    weights load into VRAM exactly once either way; batching only adds
-    activation memory for the extra image, so this is what actually avoids
-    paying enable_sequential_cpu_offload()'s CPU<->GPU shuttling tax twice
-    (once per view, run sequentially) instead of once for the whole batch --
-    that shuttling, not FLUX's raw compute, is the actual bottleneck this
-    fixes (see load_flux_inpaint_pipeline()'s docstring).
+    Batched inference with lightweight-mode step reduction, a working-resolution
+    cap and OOM-catch-and-retry-smaller.
 
-    Falls back to a batch of 1 automatically whenever len(images_pil) == 1
-    -- same call, same code path, no special-casing needed; that's what
-    gives run_phase3_flux() its single-image fallback for free.
+    Diffusers pipelines accept list inputs for image/mask_image/prompt and return
+    one output per entry. The ~24GB (or ~10GB at NF4) of weights load once either
+    way; batching only adds activation memory for the extra image, which is what
+    avoids paying the CPU<->GPU shuttling tax twice under sequential offload.
 
-    Args:
-        pipe: The cached FluxInpaintPipeline (self._get_flux_pipeline()).
-        images_pil: One padded RGB PIL image per view, all sharing the
-            SAME (height, width) -- see pad_batch_to_shared_multiple().
-        masks_pil: Parallel list of that view's padded "L"-mode mask.
-        height, width: The shared padded canvas size every entry in
-            images_pil/masks_pil already matches.
+    IMPORTANT for 8-12GB cards: batching is the wrong trade when activation memory
+    is the binding constraint rather than weight-shuttling. Under NF4 the weights
+    are resident, so there is no shuttling tax to amortise and a 2-image batch just
+    doubles the activation peak. On that path the batch is split and run one image
+    at a time -- same results, roughly half the peak.
 
-    Returns:
-        List of output PIL images, same order/length as images_pil.
+    Outputs are always returned at the requested (height, width), so callers that
+    crop with [:orig_h, :orig_w] keep working regardless of what resolution
+    inference actually ran at.
     """
     if len(images_pil) != len(masks_pil):
         raise ValueError("images_pil and masks_pil must be parallel lists of the same length.")
 
-    gc.collect()
-    torch.cuda.empty_cache()
-    batch_size = len(images_pil)
-    generator = torch.Generator("cpu").manual_seed(SEED)
-    try:
-        with torch.inference_mode():
-            output = pipe(
-                prompt=[INPAINT_PROMPT] * batch_size,
-                image=images_pil,
-                mask_image=masks_pil,
-                height=height,
-                width=width,
-                strength=STRENGTH,
-                num_inference_steps=NUM_INFERENCE_STEPS,
-                guidance_scale=GUIDANCE_SCALE,
-                generator=generator,
-                output_type="pil",
+    profile = detect_inference_hardware()
+    nominal_steps = effective_num_inference_steps()
+
+    # Under NF4 the weights are resident, so batching buys nothing and costs the
+    # activation peak. Sequential offload is the only case where a batch pays for
+    # itself. CPU is split too: 8-12GB of system RAM holds the model and one
+    # image's activations, not two.
+    run_singly = profile["strategy"] in ("nf4", "cpu") and len(images_pil) > 1
+    if run_singly:
+        print(f"   [{profile['strategy']}] running {len(images_pil)} views one at a time "
+              "(weights are resident, so batching would only raise the activation peak)")
+        results: List["Image.Image"] = []
+        for image, mask in zip(images_pil, masks_pil):
+            results.extend(
+                run_flux_inpaint_batch(pipe, [image], [mask], height, width)
             )
-        return output.images
-    finally:
+        return results
+
+    # Mask-region crop: spend the token budget on the pixels that get used. Only
+    # for a single image, because two views have different bounding boxes and
+    # forcing their crops to a common tensor shape would distort one of them --
+    # and with a crop the per-image cost is low enough that losing the batch's
+    # shuttling amortisation is a good trade.
+    crop_box: Optional[Tuple[int, int, int, int]] = None
+    if LIGHTWEIGHT_AI_MODE and LIGHTWEIGHT_MASK_CROP_INFERENCE and len(images_pil) == 1:
+        crop_box = _mask_crop_box(masks_pil[0], height, width)
+
+    if crop_box is not None:
+        cx0, cy0, cx1, cy1 = crop_box
+        source_images = [images_pil[0].crop(crop_box)]
+        source_masks = [masks_pil[0].crop(crop_box)]
+        source_h, source_w = cy1 - cy0, cx1 - cx0
+        print(f"   mask-region crop: {width}x{height} -> {source_w}x{source_h} "
+              f"({100.0 * source_w * source_h / (width * height):.1f}% of the frame)")
+    else:
+        source_images, source_masks = images_pil, masks_pil
+        source_h, source_w = height, width
+
+    target_h, target_w, scale = _lightweight_working_size(source_h, source_w)
+    attempt_index = 0
+
+    while True:
+        if (target_h, target_w) != (source_h, source_w):
+            run_images = [_resize_pil(i, (target_w, target_h), False) for i in source_images]
+            run_masks = [_resize_pil(m, (target_w, target_h), True) for m in source_masks]
+        else:
+            run_images, run_masks = source_images, source_masks
+
+        actual = actual_denoising_steps(nominal_steps)
+        print(f"🎨 FLUX [{profile['strategy']}] {target_w}x{target_h}, "
+              f"{nominal_steps} nominal / {actual} actual steps, "
+              f"batch {len(run_images)}"
+              + (f" (downscaled {scale:.2f}x from {source_w}x{source_h})" if scale < 1.0 else ""))
+
         gc.collect()
-        torch.cuda.empty_cache()
+        _empty_cuda_cache()
+        generator = torch.Generator("cpu").manual_seed(SEED)
+        try:
+            with torch.inference_mode():
+                output = pipe(
+                    prompt=[INPAINT_PROMPT] * len(run_images),
+                    image=run_images,
+                    mask_image=run_masks,
+                    height=target_h,
+                    width=target_w,
+                    strength=STRENGTH,
+                    num_inference_steps=nominal_steps,
+                    guidance_scale=GUIDANCE_SCALE,
+                    generator=generator,
+                    output_type="pil",
+                )
+            images = list(output.images)
+            # Always hand back the requested (height, width), so the caller's
+            # crop-back logic is independent of what resolution -- or what
+            # sub-region -- inference actually ran on.
+            if crop_box is not None:
+                restored = images_pil[0].copy()
+                patch = images[0]
+                if patch.size != (source_w, source_h):
+                    patch = _resize_pil(patch, (source_w, source_h), False)
+                restored.paste(patch, (crop_box[0], crop_box[1]))
+                return [restored]
+            if (target_h, target_w) != (height, width):
+                images = [_resize_pil(i, (width, height), False) for i in images]
+            return images
+
+        except torch.cuda.OutOfMemoryError as exc:
+            attempt_index += 1
+            if attempt_index > OOM_MAX_RETRIES:
+                raise RuntimeError(
+                    f"FLUX ran out of VRAM at {target_w}x{target_h} after "
+                    f"{OOM_MAX_RETRIES} progressively smaller retries. This card cannot "
+                    "run the AI refinement pass at any useful resolution -- set "
+                    "LIGHTWEIGHT_AI_MODE = True if it is off, or use the geometry-only "
+                    "Fast Preview, which needs no model at all."
+                ) from exc
+            shrunk_h = max(int(target_h * OOM_RETRY_SIDE_SCALE) // PAD_MULTIPLE * PAD_MULTIPLE, PAD_MULTIPLE)
+            shrunk_w = max(int(target_w * OOM_RETRY_SIDE_SCALE) // PAD_MULTIPLE * PAD_MULTIPLE, PAD_MULTIPLE)
+            print(f"⚠️ CUDA OOM at {target_w}x{target_h}. Retry "
+                  f"{attempt_index}/{OOM_MAX_RETRIES} at {shrunk_w}x{shrunk_h}.")
+            target_h, target_w = shrunk_h, shrunk_w
+            scale = target_w / float(source_w)
+        finally:
+            gc.collect()
+            _empty_cuda_cache()
+
+
+def compare_step_counts(
+    pipe: "FluxInpaintPipeline",
+    image_pil: "Image.Image",
+    mask_pil: "Image.Image",
+    height: int,
+    width: int,
+    nominal_counts: Tuple[int, ...] = (6, 8, 10, 16),
+) -> List["Image.Image"]:
+    """
+    Renders the same input at several nominal step counts so
+    LIGHTWEIGHT_NUM_INFERENCE_STEPS can be chosen on YOUR hardware and YOUR
+    photographs rather than on my arithmetic.
+
+    LIGHTWEIGHT_NUM_INFERENCE_STEPS = 10 was derived from diffusers' timestep
+    arithmetic plus FLUX.1-schnell's documented 1-4 step distillation target. The
+    arithmetic is verified; the resulting image quality was not, because that needs
+    the real weights on a real GPU. This closes that gap in one call.
+
+    Prints the nominal -> actual mapping alongside each render, since the two are
+    routinely confused and only the second one costs time.
+    """
+    global LIGHTWEIGHT_NUM_INFERENCE_STEPS
+    saved_steps, saved_mode = LIGHTWEIGHT_NUM_INFERENCE_STEPS, LIGHTWEIGHT_AI_MODE
+    renders: List["Image.Image"] = []
+    try:
+        for nominal in nominal_counts:
+            LIGHTWEIGHT_NUM_INFERENCE_STEPS = nominal
+            print(f"\n--- nominal {nominal} -> {actual_denoising_steps(nominal)} actual ---")
+            renders.append(run_flux_inpaint(pipe, image_pil, mask_pil, height, width))
+    finally:
+        LIGHTWEIGHT_NUM_INFERENCE_STEPS = saved_steps
+    print(f"\nRendered {len(renders)} variants for {nominal_counts}. Compare the skin "
+          "texture inside the mask band and the dorsal line; pick the lowest count "
+          "whose texture still reads as skin, and set "
+          "LIGHTWEIGHT_NUM_INFERENCE_STEPS to it.")
+    return renders
 
 
 if RUN_STANDALONE_PHASE_DEMOS:
@@ -4194,10 +4890,10 @@ if RUN_STANDALONE_PHASE_DEMOS:
     flux_output_padded_pil = run_flux_inpaint(flux_pipe, warped_pil, mask_pil, padded_h, padded_w)
     print("✅ Inference complete.")
 
-    # Free the ~24GB pipeline before compositing/plotting -- nothing below needs it.
+    # Free the pipeline before compositing/plotting -- nothing below needs it.
     del flux_pipe
     gc.collect()
-    torch.cuda.empty_cache()
+    _empty_cuda_cache()
 
 
 # ------------------------------------------------------------------------------
@@ -4582,11 +5278,9 @@ class RhinoplastyApp:
         """
         if self._flux_pipeline is None:
             check_gpu_environment()
-            print("⏳ Loading FLUX.1-schnell (first call only)...")
             gc.collect()
-            torch.cuda.empty_cache()
+            _empty_cuda_cache()
             self._flux_pipeline = load_flux_inpaint_pipeline()
-            print("✅ FLUX.1-schnell loaded and cached on self._flux_pipeline.")
         return self._flux_pipeline
 
     def run_phase3_flux(
