@@ -3701,6 +3701,451 @@ def _assert_feather_headroom(
 
 
 # ==============================================================================
+# D3: THE ADDITIVE INFLATION PRIMITIVE
+# ==============================================================================
+# The mirror image of _dorsal_cut_profile, and the workhorse of every geometric
+# filler parameter. Read that function first: this one is deliberately shaped
+# like it, and the places where it differs are the places CLAUDE.md I8 and I9
+# say a fill is not a cut run backwards.
+#
+# WHY A FILL IS NOT A NEGATED CUT, in the two ways that matter:
+#
+# 1. TWO-SIDED HEADROOM (I8). The cut's depth profile holds at FULL strength
+#    from the new silhouette outward through the vacated band, and decays only
+#    INWARD, where it stretches skin -- det(J) > 1, unconditionally fold-free.
+#    A fill pushes tissue OUT, so its profile has a real gradient on both the
+#    tissue side and the background side, and both must clear
+#    DORSAL_GRADIENT_HEADROOM. That is where LIQRHINO_MAX_FILL_RATIO comes from
+#    below -- it is derived from the one-sided cut's own budget, not chosen.
+#
+# 2. CURVATURE (the fold term the dorsal rewrite removed). The dorsal field
+#    ended up displacing along a CONSTANT chord normal precisely because a
+#    per-sample rotating normal carries a `depth * curvature` term, and the map
+#    folds wherever the depth exceeds the local radius of curvature -- measured
+#    there as a legitimate 9px cut on a ~9px-radius silhouette driving the
+#    global guard down to 2%, i.e. silently cancelling the operation.
+#
+#    A filler contour has no chord to displace along: the lip vermilion is a
+#    closed loop and the malar ROI is a curved arc, so "one constant direction"
+#    is not available and D3's requirement to follow the LOCAL normal is not
+#    optional. The curvature term is therefore handled rather than avoided --
+#    _contour_curvature measures it and _curvature_safe_fill_cap bounds the
+#    depth by the local radius, which is the same fold that comment describes,
+#    now bounded explicitly instead of dodged. The dorsal path is NOT changed:
+#    it still uses its constant chord normal, and it should.
+# ==============================================================================
+
+# Derived, not picked. The cut spends its fold budget on ONE side: at the
+# maximum cut of DORSAL_MAX_CUT_RATIO the inward decay must be at least
+# DORSAL_GRADIENT_HEADROOM x that depth. A fill has to fit the SAME kind of
+# band on BOTH sides of the same contour, so within any given normal budget its
+# maximum depth is exactly half the cut's. That factor of 2 is the one-sided
+# vs two-sided ratio I8 states; it is not a tuning constant, and changing it
+# means claiming a fill only needs headroom on one side.
+LIQRHINO_MAX_FILL_RATIO: float = DORSAL_MAX_CUT_RATIO / 2.0    # 0.0375
+FILL_INWARD_HOLD_RATIO: float = DORSAL_INWARD_HOLD_RATIO       # 0.012
+FILL_OUTWARD_HOLD_RATIO: float = DORSAL_OUTWARD_HOLD_RATIO     # 0.020
+FILL_DEPTH_RATIO: float = DORSAL_DEPTH_RATIO                   # 0.115
+FILL_OUTWARD_TAPER_RATIO: float = DORSAL_OUTWARD_TAPER_RATIO   # 0.090
+FILL_SMOOTH_RATIO: float = DORSAL_EXCESS_SMOOTH_RATIO          # 0.035
+FILL_FIELD_POLISH_RATIO: float = DORSAL_FIELD_POLISH_RATIO     # 0.010
+FILL_CONTOUR_SAMPLES: int = DORSAL_TRACE_SAMPLES               # 240
+
+# How much of the local radius of curvature a fill may consume. The arc-length
+# scale factor of an offset curve is (1 - A*kappa), so the surface folds at
+# A*kappa = 1; holding A*kappa <= this keeps that factor at or above
+# 1 - 0.45 = 0.55, comfortably clear of JACOBIAN_MIN_DET's 0.35 before the
+# normal-direction term is even considered.
+FILL_CURVATURE_BUDGET: float = 0.45
+
+# How much of the distance to the contour's own MEDIAL AXIS the inward decay
+# band may occupy. On the convex side the medial axis sits one local radius of
+# curvature in, and that is where the nearest-contour-point assignment flips
+# from one side of the structure to the other -- so the normal direction is
+# discontinuous there by construction. If the inward gate has not already
+# reached zero, that discontinuity IS a fold, and it is a fold no amount of
+# gradient headroom prevents, because it comes from the direction field rather
+# than from the depth profile. Measured on a 70x46px closed loop before this
+# bound existed: min det(J) = +0.312, under JACOBIAN_MIN_DET, with a clean
+# depth profile and both taper bands satisfied.
+FILL_MEDIAL_SAFETY: float = 0.90
+
+
+def _contour_curvature(contour: np.ndarray, normals: np.ndarray,
+                       closed: bool = False) -> np.ndarray:
+    """
+    Signed curvature per sample, in 1/px, measured against the OUTWARD normal.
+
+        kappa = (d t_hat / ds) . n_hat
+
+    Positive kappa is the compressive direction: offsetting the curve outward
+    by A scales its arc-length element by (1 - A*kappa), so a positive kappa
+    shortens it and a large enough A inverts it. Negative kappa (the curve
+    bending away from the fill) only stretches, which is unconditionally safe
+    -- the same asymmetry I8 states for the decay bands.
+
+    Assumes `contour` is already arc-length uniform, which is what
+    _resample_polyline guarantees and why this can divide by a scalar ds
+    instead of a per-sample one.
+
+    ENDPOINTS ARE NOT ESTIMATED BY np.gradient, and that is not fussiness.
+    np.gradient falls back to a ONE-SIDED difference at each end, which on a
+    circle of radius 12px read kappa = 0.031 where the true value is 0.083 --
+    a 60% under-estimate, i.e. the curvature cap silently letting through
+    almost three times the safe depth at exactly the two samples nobody looks
+    at. Worse, _smooth1d pads by EDGE replication, so those two bad samples do
+    not get averaged away; they set the plateau. A closed contour wraps
+    instead; an open one replicates its nearest reliable interior estimate.
+    """
+    n = contour.shape[0]
+    if n < 5:
+        return np.zeros(n, dtype=np.float64)
+    if closed:
+        forward, backward = np.roll(contour, -1, axis=0), np.roll(contour, 1, axis=0)
+        tangent = (forward - backward) / 2.0
+    else:
+        tangent = np.gradient(contour, axis=0)
+    ds = np.linalg.norm(tangent, axis=1)
+    ds_mean = float(np.mean(ds[ds > EPSILON])) if np.any(ds > EPSILON) else 1.0
+    unit_tangent = tangent / np.maximum(ds[:, None], EPSILON)
+    if closed:
+        dt = (np.roll(unit_tangent, -1, axis=0)
+              - np.roll(unit_tangent, 1, axis=0)) / 2.0 / max(ds_mean, EPSILON)
+    else:
+        dt = np.gradient(unit_tangent, axis=0) / max(ds_mean, EPSILON)
+    curvature = np.einsum("ij,ij->i", dt, normals)
+    if not closed:
+        curvature[0] = curvature[1] = curvature[2]
+        curvature[-1] = curvature[-2] = curvature[-3]
+    return curvature
+
+
+def _curvature_safe_fill_cap(
+    depth: np.ndarray,
+    curvature: np.ndarray,
+    budget: float = FILL_CURVATURE_BUDGET,
+) -> np.ndarray:
+    """
+    Caps the fill depth where the contour bends toward the fill, so the
+    `depth * curvature` term can never invert the offset surface.
+
+    Only positive (compressive) curvature binds. Applied per sample rather than
+    globally so a tight corner does not flatten the whole fill -- and then
+    smoothed by the caller, because a per-sample cap introduces exactly the
+    kind of slope kink _dorsal_cut_profile's smoothing step exists to remove.
+    """
+    compressive = np.maximum(curvature, 0.0)
+    limit = np.where(compressive > EPSILON, budget / np.maximum(compressive, EPSILON),
+                     np.inf)
+    return np.minimum(depth, limit)
+
+
+def build_inflation_field(
+    contour: np.ndarray,
+    normals: np.ndarray,
+    depth_profile: np.ndarray,
+    scale_anchor: float,
+    x_grid: np.ndarray,
+    y_grid: np.ndarray,
+    diagnostics: Optional[Dict[str, Any]] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    The additive counterpart of build_dorsal_reduction_field: pushes tissue
+    OUTWARD along the local contour normal by `depth_profile` pixels, and
+    cannot push it inward anywhere.
+
+    Args:
+        contour: ordered polyline in image coords, (n, 2). Resampled to
+            arc-length-uniform internally via _resample_polyline.
+        normals: OUTWARD unit normals, (n, 2), as produced by _polyline_frame.
+            Recomputed after resampling so the two stay aligned.
+        depth_profile: per-sample fill depth in px. Negative entries are
+            clamped, not rejected -- see property 1.
+        x_grid, y_grid: the caller's coordinate grids, so this shares the one
+            meshgrid apply_facial_edit already built.
+
+    Returns (dx, dy) as a BACKWARD-MAP field, matching every other accumulator
+    in this file.
+
+    SIGN, stated because it is the easiest thing here to get backwards:
+    cv2.remap computes dst(p) = src(p + d(p)), so to make visible content move
+    by +A along the outward normal the map must carry -A along it. This
+    function therefore returns -depth * n_hat, exactly the opposite sign to
+    build_dorsal_reduction_field, which removes tissue. `_accumulate_pinch`
+    makes the same point for the bilateral path.
+
+    THE FIVE PROPERTIES (each has its own check in
+    _self_test_inflation_primitive):
+
+    1. depth >= 0 BY CONSTRUCTION. np.maximum(depth_profile, 0.0) is applied
+       first, mirroring the cut path's max(excess, 0). There is no code path
+       through this function that can subtract volume, which is what makes
+       CLAUDE.md I9 a property of the primitive rather than a review item.
+    2. TWO-SIDED HEADROOM. Both taper bands are floored at
+       DORSAL_GRADIENT_HEADROOM x max(depth), and the depth itself is capped
+       at LIQRHINO_MAX_FILL_RATIO x scale_anchor, which is derived from that
+       requirement.
+    3. DISPLACEMENT FOLLOWS THE LOCAL NORMAL, so the fill inflates
+       perpendicular to the surface instead of shearing it sideways -- with
+       the curvature term that costs bounded by _curvature_safe_fill_cap.
+    4. END TAPER TO EXACTLY ZERO at both ends of the polyline, via the same
+       smoothstep ramp over DORSAL_END_TAPER_FRACTION of the samples that the
+       cut path uses, so a fill can never terminate in a step. Skipped for a
+       closed contour, which has no ends to taper.
+    5. DEPTH SMOOTHED ALONG THE CONTOUR, which removes the slope kink that any
+       max(..., 0) -- and the per-sample curvature cap -- leaves behind.
+    """
+    height, width = y_grid.shape
+    zero = np.zeros((height, width), dtype=np.float32)
+
+    contour = np.asarray(contour, dtype=np.float64)
+    depth_profile = np.asarray(depth_profile, dtype=np.float64).ravel()
+    if contour.ndim != 2 or contour.shape[1] != 2 or contour.shape[0] < 4:
+        return zero, zero.copy()
+    if depth_profile.shape[0] != contour.shape[0]:
+        raise ValueError(
+            f"depth_profile has {depth_profile.shape[0]} samples but contour has "
+            f"{contour.shape[0]}. They index the same polyline; resample together."
+        )
+
+    # A closed contour must not be end-tapered -- its "ends" are an interior
+    # point of a loop, and tapering there would carve a notch in the fill.
+    closed = bool(np.linalg.norm(contour[0] - contour[-1]) <= 0.5)
+
+    # --- Resample everything onto one arc-length-uniform parameterisation ----
+    # Uniform spacing is what lets the smoothing sigma below be expressed in
+    # pixels: without it, one sigma means different physical distances in the
+    # tight and slack parts of the curve (see _resample_polyline's note).
+    n_samples = max(int(FILL_CONTOUR_SAMPLES), 8)
+    resampled = _resample_polyline(contour, n_samples)
+    source_t = np.linspace(0.0, 1.0, contour.shape[0])
+    target_t = np.linspace(0.0, 1.0, n_samples)
+    depth = np.interp(target_t, source_t, depth_profile)
+
+    # Re-derive normals on the RESAMPLED curve (arc-length-uniform, so they
+    # are smoother than the caller's), then sign-align them PER SAMPLE to the
+    # caller's.
+    #
+    # Per sample, not globally, and that distinction is load-bearing.
+    # _polyline_frame resolves "which way is outward" with a single global test
+    # against one reference direction, which is exactly right for the dorsal
+    # silhouette it was written for -- an open arc with a well-defined facing
+    # side. It DEGENERATES on a closed contour: go all the way round a loop and
+    # the outward normals cancel, so the mean is ~0 and the global test decides
+    # the orientation of the whole loop on numerical noise. A lip vermilion is
+    # a closed loop. Sign-aligning per sample keeps _polyline_frame's smoothing
+    # while letting the caller, who knows which side the tissue is on, own the
+    # orientation.
+    supplied = np.asarray(normals, dtype=np.float64)
+    if supplied.shape != contour.shape:
+        raise ValueError(
+            f"normals has shape {supplied.shape} but contour has {contour.shape}; "
+            "they must be per-sample aligned."
+        )
+    supplied_resampled = np.stack([
+        np.interp(target_t, source_t, supplied[:, 0]),
+        np.interp(target_t, source_t, supplied[:, 1]),
+    ], axis=1)
+    _, unit_normals = _polyline_frame(resampled, np.array([1.0, 0.0]))
+    disagree = np.einsum("ij,ij->i", unit_normals, supplied_resampled) < 0.0
+    unit_normals[disagree] = -unit_normals[disagree]
+
+    # --- Property 1: depth >= 0, by construction -----------------------------
+    depth = np.maximum(depth, 0.0)
+
+    # --- Property 2 + 3: the two caps ----------------------------------------
+    depth = np.minimum(depth, LIQRHINO_MAX_FILL_RATIO * scale_anchor)
+    curvature = _contour_curvature(resampled, unit_normals, closed=closed)
+    depth = _curvature_safe_fill_cap(depth, curvature)
+
+    # --- Property 5: smooth along the contour --------------------------------
+    # Clamp before smoothing, exactly as the cut path does: Gaussian smoothing
+    # of an array bounded in [0, M] stays in [0, M], so both caps survive, and
+    # smoothing afterwards is what erases the kinks the caps just introduced.
+    depth = _smooth1d(depth, max(FILL_SMOOTH_RATIO * scale_anchor, 1.0))
+
+    # --- Property 4: end taper to EXACTLY zero -------------------------------
+    if not closed:
+        taper_n = max(int(round(DORSAL_END_TAPER_FRACTION * n_samples)), 2)
+        ramp = _smoothstep(np.arange(taper_n) / float(taper_n))
+        taper = np.ones(n_samples)
+        taper[:taper_n] = ramp
+        taper[-taper_n:] = ramp[::-1]
+        depth = depth * taper
+
+    max_depth = float(depth.max()) if depth.size else 0.0
+    if max_depth <= EPSILON:
+        return zero, zero.copy()
+
+    # --- The normal-direction profile g(s) -----------------------------------
+    # Mirror of the cut's, with the plateau on the other side: full strength
+    # from just inside the ORIGINAL surface out through the NEW surface at
+    # +depth, then decaying both ways. Both bands carry the headroom.
+    hold_in = FILL_INWARD_HOLD_RATIO * scale_anchor
+    hold_out = FILL_OUTWARD_HOLD_RATIO * scale_anchor
+
+    # THE MEDIAL-AXIS BOUND. The inward band has to die to zero before the
+    # nearest-contour-point assignment flips to the far side of the structure,
+    # which happens one local radius of curvature in on the convex side. This
+    # is the constraint that says you cannot inflate a small structure by an
+    # arbitrary fraction of a big face: a lip only has so much thickness behind
+    # it. Deriving the cap from the geometry -- and reducing the depth when the
+    # geometry cannot afford it -- is D2's "feather width is derived, not
+    # chosen" applied to the normal direction.
+    medial_room = np.inf
+    convex_kappa = float(np.max(-np.minimum(curvature, 0.0))) if curvature.size else 0.0
+    if convex_kappa > EPSILON:
+        medial_room = FILL_MEDIAL_SAFETY / convex_kappa
+        affordable = max((medial_room - hold_in) / DORSAL_GRADIENT_HEADROOM, 0.0)
+        if affordable < max_depth:
+            # Uniform rescale, so the smoothing and the end taper above are
+            # preserved rather than re-kinked.
+            depth = depth * (affordable / max(max_depth, EPSILON))
+            max_depth = float(depth.max())
+
+    if max_depth <= EPSILON:
+        return zero, zero.copy()
+
+    depth_in = max(FILL_DEPTH_RATIO * scale_anchor,
+                   DORSAL_GRADIENT_HEADROOM * max_depth)
+    depth_in = float(min(depth_in, max(medial_room - hold_in, EPSILON)))
+    taper_out = max(FILL_OUTWARD_TAPER_RATIO * scale_anchor,
+                    DORSAL_GRADIENT_HEADROOM * max_depth)
+
+    pad = int(np.ceil(max_depth + hold_in + depth_in + hold_out + taper_out + 4.0))
+    x0 = max(int(np.floor(resampled[:, 0].min())) - pad, 0)
+    x1 = min(int(np.ceil(resampled[:, 0].max())) + pad + 1, width)
+    y0 = max(int(np.floor(resampled[:, 1].min())) - pad, 0)
+    y1 = min(int(np.ceil(resampled[:, 1].max())) + pad + 1, height)
+    if x1 <= x0 or y1 <= y0:
+        return zero, zero.copy()
+
+    # Nearest contour sample per pixel. A KD-tree rather than the cut path's
+    # chord projection because a filler contour is a loop or a strongly curved
+    # arc, where "project onto the chord" is not defined -- the cut could
+    # assume a silhouette that never doubles back along its own radix->tip
+    # chord, and a lip outline emphatically does.
+    from scipy.spatial import cKDTree
+
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    pixels = np.stack([xx.ravel(), yy.ravel()], axis=1).astype(np.float64)
+    _, nearest = cKDTree(resampled).query(pixels, k=1)
+
+    base = resampled[nearest]
+    normal_at = unit_normals[nearest]
+    depth_at = depth[nearest]
+    signed = np.einsum("ij,ij->i", pixels - base, normal_at)
+
+    gate_inward = _smoothstep((signed - (-hold_in - depth_in)) / depth_in)
+    gate_outward = 1.0 - _smoothstep(
+        (signed - (depth_at + hold_out)) / taper_out
+    )
+    gate = np.where(depth_at > 0.0, np.minimum(gate_inward, gate_outward), 0.0)
+
+    amplitude = depth_at * gate
+    # NEGATIVE: a backward map moves content the other way. See the SIGN note.
+    dx_flat = -amplitude * normal_at[:, 0]
+    dy_flat = -amplitude * normal_at[:, 1]
+
+    shape = (y1 - y0, x1 - x0)
+    polish = max(FILL_FIELD_POLISH_RATIO * scale_anchor, 0.8)
+    # Blurring a displacement field can only REDUCE its gradients, so this is a
+    # strictly fold-safe polish step (same argument as DORSAL_FIELD_POLISH_RATIO).
+    dx_roi = cv2.GaussianBlur(dx_flat.reshape(shape).astype(np.float32), (0, 0), polish)
+    dy_roi = cv2.GaussianBlur(dy_flat.reshape(shape).astype(np.float32), (0, 0), polish)
+
+    total_dx = zero
+    total_dy = zero.copy()
+    total_dx[y0:y1, x0:x1] = dx_roi
+    total_dy[y0:y1, x0:x1] = dy_roi
+
+    if diagnostics is not None:
+        diagnostics.update({
+            "contour": resampled,
+            "normals": unit_normals,
+            "depth": depth,
+            "curvature": curvature,
+            "max_depth_px": max_depth,
+            "requested_max_px": float(np.max(np.maximum(depth_profile, 0.0))),
+            "medial_room_px": float(medial_room),
+            "convex_kappa": convex_kappa,
+            "depth_in_px": depth_in,
+            "taper_out_px": taper_out,
+            "closed_contour": closed,
+            "roi": (x0, y0, x1, y1),
+        })
+    return total_dx, total_dy
+
+
+def assert_additive_only(
+    total_dx: np.ndarray,
+    total_dy: np.ndarray,
+    contour: np.ndarray,
+    normals: np.ndarray,
+    roi_mask: Optional[np.ndarray] = None,
+    label: str = "",
+    epsilon: float = 1e-3,
+) -> Dict[str, float]:
+    """
+    CLAUDE.md I9, enforced: inside the ROI, the displacement of CONTENT along
+    the local outward surface normal must be >= -epsilon everywhere.
+
+    "A filler simulation that makes any part of the face smaller is clinically
+    wrong, and a patient shown that image has been misled." That is why this
+    raises instead of warning.
+
+    Note the sign inversion, which is the whole subtlety: the fields here are
+    BACKWARD maps, so content moves by MINUS the field. The additive quantity
+    is therefore -(d . n_hat), not (d . n_hat). Checking the field directly
+    would assert precisely the wrong thing, and would pass on a field that
+    shrinks the face.
+
+    Returns the measured margin so a caller can report how much headroom a
+    parameter actually had, rather than only that it passed.
+    """
+    from scipy.spatial import cKDTree
+
+    contour = np.asarray(contour, dtype=np.float64)
+    height, width = total_dx.shape
+    if roi_mask is None:
+        active = np.ones((height, width), dtype=bool)
+    else:
+        active = roi_mask > 0.0
+    # Only pixels that actually moved can violate anything; testing the rest
+    # just dilutes the reported margin with a sea of exact zeros.
+    active = active & ((np.abs(total_dx) > 0.0) | (np.abs(total_dy) > 0.0))
+    if not np.any(active):
+        return {"min_outward_px": 0.0, "n_tested": 0.0, "violations": 0.0}
+
+    ys, xs = np.nonzero(active)
+    pixels = np.stack([xs, ys], axis=1).astype(np.float64)
+    _, nearest = cKDTree(contour).query(pixels, k=1)
+    normal_at = np.asarray(normals, dtype=np.float64)[nearest]
+
+    content_dx = -total_dx[ys, xs].astype(np.float64)
+    content_dy = -total_dy[ys, xs].astype(np.float64)
+    outward = content_dx * normal_at[:, 0] + content_dy * normal_at[:, 1]
+
+    violations = int(np.count_nonzero(outward < -epsilon))
+    if violations:
+        worst = float(outward.min())
+        raise AssertionError(
+            f"assert_additive_only FAILED for {label or 'field'}: {violations} of "
+            f"{outward.size} moved pixels travel INWARD along the surface normal "
+            f"(worst {worst:.4f}px, tolerance -{epsilon}). Filler can only add "
+            "volume (CLAUDE.md I9). A vector-lift parameter that legitimately "
+            "moves tissue tangentially must declare additive_only=False and be "
+            "justified individually -- the declared exceptions are "
+            "oral_commissure_lift, cheek_lifting_effect and chin_length."
+        )
+    return {
+        "min_outward_px": float(outward.min()),
+        "n_tested": float(outward.size),
+        "violations": 0.0,
+    }
+
+
+# ==============================================================================
 # THE REGISTRY ITSELF -- nose only, reproducing today's eleven sliders
 # ==============================================================================
 # The FLUX prompt lives on the RegionSpec (D5), which means the string has to
@@ -8029,6 +8474,194 @@ def _self_test_nose_regression(full: Optional[bool] = None) -> None:
           "bit-identical to the pre-refactor baseline.")
 
 
+def _self_test_inflation_primitive() -> None:
+    """
+    D3's proof obligation: a synthetic contour with a known fill depth must
+    show (a) measured outward displacement within 2% of requested, (b)
+    min det(J) >= JACOBIAN_MIN_DET, (c) no pixel moved inward.
+
+    Three contours are exercised, because they fail differently.
+
+      * An open arc: the general case, and the only one with ends to taper.
+      * A closed loop -- a lip outline is one -- which must NOT be end-tapered.
+      * A tight CONCAVE crease, which is the only one of the three where the
+        curvature cap can bind, and the reason it exists.
+
+    On the sign of that last one, because getting it backwards is easy and
+    this test originally did: inflating a CONVEX contour outward makes the
+    offset surface longer (radius r -> r + A), so it stretches and is
+    unconditionally safe -- no cap is needed and none should fire. It is
+    filling a CONCAVITY that compresses, because the offset surface there is
+    shorter than the original, and it inverts outright once the fill depth
+    reaches the local radius. That is the `depth * curvature` fold the dorsal
+    rewrite sidestepped with a constant chord normal, and a filler simulator
+    cannot sidestep it: the nasolabial fold and the tear trough ARE concave
+    creases, and filling them is the entire point.
+    """
+    height, width, scale = 420, 420, 300.0
+    x_grid, y_grid = np.meshgrid(
+        np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32)
+    )
+    requested = 0.9 * LIQRHINO_MAX_FILL_RATIO * scale     # ~10.1px at 300px
+
+    def arc_contour() -> Tuple[np.ndarray, np.ndarray]:
+        t = np.linspace(-0.9, 0.9, 200)
+        pts = np.stack([210.0 + 110.0 * t, 210.0 - 40.0 * t ** 2], axis=1)
+        _, nrm = _polyline_frame(pts, np.array([0.0, -1.0]))
+        return pts, nrm
+
+    def loop_contour() -> Tuple[np.ndarray, np.ndarray]:
+        # 88 x 62px. Sized so the geometry can AFFORD the requested fill: the
+        # tightest convex radius is b^2/a = 43.7px, so the medial-axis bound
+        # allows (0.9*43.7 - hold_in)/2.4 = 14.9px, comfortably above the
+        # 10.1px requested. A loop that cannot afford it is a separate case
+        # below, because "delivers what was asked" and "degrades safely when
+        # it cannot" are different promises.
+        t = np.linspace(0.0, 2.0 * np.pi, 220, endpoint=False)
+        pts = np.stack([210.0 + 88.0 * np.cos(t), 210.0 + 62.0 * np.sin(t)], axis=1)
+        centre = pts.mean(axis=0)
+        radial = pts - centre
+        _, nrm = _polyline_frame(pts, radial.mean(axis=0) + np.array([1.0, 0.0]))
+        # Orient outward from the centroid, which for a closed loop is what
+        # "outward" means; _polyline_frame's global test cannot resolve it.
+        flip = np.einsum("ij,ij->i", nrm, radial) < 0.0
+        nrm[flip] = -nrm[flip]
+        return pts, nrm
+
+    failures: List[str] = []
+    print(f"\n{'=' * 74}\nSELF-TEST: additive inflation primitive "
+          f"(requested {requested:.2f}px on a {scale:.0f}px face)\n{'=' * 74}")
+
+    for name, builder in (("open arc", arc_contour), ("closed loop", loop_contour)):
+        contour, normals = builder()
+        depth_profile = np.full(contour.shape[0], requested)
+        diag: Dict[str, Any] = {}
+        dx, dy = build_inflation_field(
+            contour, normals, depth_profile, scale, x_grid, y_grid, diag,
+        )
+
+        # (a) measured outward displacement, sampled at the plateau -- away
+        # from the ends, where the taper is SUPPOSED to reduce it.
+        resampled, unit_normals = diag["contour"], diag["normals"]
+        core = slice(int(0.35 * len(resampled)), int(0.65 * len(resampled)))
+        probes = resampled[core] - unit_normals[core] * 2.0     # just inside tissue
+        measured = []
+        for point, normal in zip(probes, unit_normals[core]):
+            col, row = int(round(point[0])), int(round(point[1]))
+            if 0 <= row < height and 0 <= col < width:
+                measured.append(-(dx[row, col] * normal[0] + dy[row, col] * normal[1]))
+        peak = float(np.max(measured)) if measured else 0.0
+        error_pct = 100.0 * abs(peak - requested) / max(requested, EPSILON)
+
+        # (b) fold-freedom of the field on its own.
+        min_det = _min_jacobian_determinant(dx, dy)
+
+        # (c) additive-only.
+        try:
+            margin = assert_additive_only(
+                dx, dy, resampled, unit_normals, label=f"inflation/{name}",
+            )
+            inward = margin["min_outward_px"]
+            additive_ok = True
+        except AssertionError as exc:
+            inward, additive_ok = float("nan"), False
+            failures.append(f"   {name}: {exc}")
+
+        print(f"\n  --- {name} ---")
+        print(f"  delivered outward displacement : {peak:.3f} px "
+              f"({error_pct:.2f}% from requested; tolerance 2%)")
+        print(f"  min det(J)                     : {min_det:+.3f}   "
+              f"(need >= {JACOBIAN_MIN_DET})")
+        print(f"  most-inward moved pixel        : {inward:+.5f} px   "
+              f"(need >= 0; negative == tissue removed)")
+        print(f"  depth cap applied              : "
+              f"{diag['max_depth_px']:.3f} px of {diag['requested_max_px']:.3f} requested")
+
+        if error_pct > 2.0:
+            failures.append(
+                f"   {name}: delivered {peak:.3f}px for a requested {requested:.3f}px "
+                f"({error_pct:.2f}% off, tolerance 2%)")
+        if min_det < JACOBIAN_MIN_DET:
+            failures.append(
+                f"   {name}: min det(J) = {min_det:+.4f} < {JACOBIAN_MIN_DET} -- the "
+                "inflation field folds on its own")
+        if additive_ok and inward < -1e-3:
+            failures.append(f"   {name}: moved tissue inward by {inward:.4f}px")
+
+    # The curvature cap must actually bind on a contour tight enough to need
+    # it -- a cap that never fires is not a cap, and this is the one guard
+    # standing between a crease fill and the fold the dorsal rewrite
+    # documented. Normals point TOWARD the centre of curvature, which is what
+    # makes this a concavity being filled rather than a bump being inflated.
+    tight_radius = 12.0
+    t = np.linspace(0.0, 2.0 * np.pi, 160, endpoint=False)
+    tight = np.stack([210.0 + tight_radius * np.cos(t),
+                      210.0 + tight_radius * np.sin(t)], axis=1)
+    radial = tight - tight.mean(axis=0)
+    _, tight_n = _polyline_frame(tight, np.array([1.0, 0.0]))
+    inward = np.einsum("ij,ij->i", tight_n, radial) > 0.0
+    tight_n[inward] = -tight_n[inward]
+    tight_diag: Dict[str, Any] = {}
+    tdx, tdy = build_inflation_field(
+        tight, tight_n, np.full(tight.shape[0], requested),
+        scale, x_grid, y_grid, tight_diag,
+    )
+    allowed = FILL_CURVATURE_BUDGET * tight_radius
+    tight_det = _min_jacobian_determinant(tdx, tdy)
+    print(f"\n  --- concave crease, r = {tight_radius:.0f}px (cap must bind) ---")
+    print(f"  requested {requested:.2f}px, delivered "
+          f"{tight_diag['max_depth_px']:.2f}px (budget {allowed:.2f}px)")
+    print(f"  min det(J)                     : {tight_det:+.3f}   "
+          f"(need >= {JACOBIAN_MIN_DET})")
+    if tight_diag["max_depth_px"] > allowed * 1.05:
+        failures.append(
+            f"   curvature cap did not bind on a concave r={tight_radius}px "
+            f"crease: allowed {allowed:.2f}px but delivered "
+            f"{tight_diag['max_depth_px']:.2f}px")
+    if tight_det < JACOBIAN_MIN_DET:
+        failures.append(
+            f"   concave crease: min det(J) = {tight_det:+.4f} < "
+            f"{JACOBIAN_MIN_DET} even with the curvature cap applied")
+
+    # A structure too small to absorb the requested fill must REDUCE the fill,
+    # not fold. This is the case a clinician actually hits -- asking for 1.5mL
+    # in a lip that can take 0.6 -- and the only acceptable answer is a
+    # smaller, still-clean result plus a diagnostic saying so.
+    t = np.linspace(0.0, 2.0 * np.pi, 200, endpoint=False)
+    small = np.stack([210.0 + 34.0 * np.cos(t), 210.0 + 17.0 * np.sin(t)], axis=1)
+    radial_s = small - small.mean(axis=0)
+    _, small_n = _polyline_frame(small, np.array([1.0, 0.0]))
+    flip_s = np.einsum("ij,ij->i", small_n, radial_s) < 0.0
+    small_n[flip_s] = -small_n[flip_s]
+    small_diag: Dict[str, Any] = {}
+    sdx, sdy = build_inflation_field(
+        small, small_n, np.full(small.shape[0], requested),
+        scale, x_grid, y_grid, small_diag,
+    )
+    small_det = _min_jacobian_determinant(sdx, sdy)
+    print(f"\n  --- structure too small for the request (34 x 17px) ---")
+    print(f"  requested {requested:.2f}px, delivered "
+          f"{small_diag['max_depth_px']:.2f}px "
+          f"(medial room {small_diag['medial_room_px']:.2f}px)")
+    print(f"  min det(J)                     : {small_det:+.3f}   "
+          f"(need >= {JACOBIAN_MIN_DET})")
+    if small_diag["max_depth_px"] >= requested:
+        failures.append(
+            "   a 34x17px structure accepted the full requested fill; the "
+            "medial-axis bound did not reduce it")
+    if small_det < JACOBIAN_MIN_DET:
+        failures.append(
+            f"   too-small structure: min det(J) = {small_det:+.4f} < "
+            f"{JACOBIAN_MIN_DET} -- it folded instead of degrading")
+
+    print(f"{'=' * 74}")
+    if failures:
+        raise AssertionError(
+            "Inflation primitive self-test FAILED:\n" + "\n".join(failures))
+    print("✅ Inflation primitive: additive by construction, fold-free, and "
+          "delivers the requested depth.\n")
+
+
 SKIP_IMPORT_SELFTESTS: bool = os.environ.get(
     "FACESIM_SKIP_SELFTEST", "") not in ("", "0", "false")
 if SKIP_IMPORT_SELFTESTS:
@@ -8055,6 +8688,7 @@ if not SKIP_IMPORT_SELFTESTS:
 # done.
 if not SKIP_IMPORT_SELFTESTS:
     _self_test_nose_regression()
+    _self_test_inflation_primitive()
 
 
 # ------------------------------------------------------------------------------
