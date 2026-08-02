@@ -3710,44 +3710,23 @@ def render_dorsal_overlay_bgr(
     return canvas
 
 
-def _self_test_dorsal_reduction() -> None:
+def build_synthetic_profile_fixture() -> Dict[str, Any]:
     """
-    Synthetic end-to-end check of the rewrite, runnable with no photo, no GPU
-    and no model weights. Renders a profile-like figure with a KNOWN dorsal
-    hump whose landmarks deliberately under-report that hump by 65% (which is
-    how a 3DMM fit regularised toward the mean face actually behaves), then
-    re-traces the silhouette of the warped output and reports:
+    The synthetic lateral-profile fixture: a profile-like figure with a KNOWN
+    11px dorsal hump, and landmarks that deliberately under-report that hump
+    by 65% (which is how a 3DMM fit regularised toward the mean face actually
+    behaves).
 
-        * how much of the convexity was removed,
-        * whether any NEW concavity appeared (the saddle/"hole" symptom),
-        * min det(J) (a fold, i.e. a tear, at <= 0).
+    EXTRACTED VERBATIM from _self_test_dorsal_reduction()'s body -- same
+    constants, same seeds (default_rng(0) for the sensor noise,
+    default_rng(3) for the landmark jitter), so it renders byte-identical
+    output to the version that produced that test's published reference
+    numbers. It was pulled out because the bit-identical nose regression
+    (_self_test_nose_regression) needs the SAME profile fixture, and a second
+    hand-copied construction is exactly how two "identical" fixtures drift
+    apart and start disagreeing about what a regression is.
 
-    Reference numbers from this test during development, 11px ground-truth
-    hump on a 340px scale_anchor:
-
-        v2 (translated Gaussian blob, sigma 9.5px)
-            slider -3 : 27% removed, min det(J) = +0.513
-            slider -6 : 46% removed, min det(J) = +0.026  <- 3% from a tear
-            silhouette roughness |h''| 0.0053 -> 0.0155    <- 2.9x WORSE
-                                                              == the "hole"
-        v3 (this implementation)
-            100%      : 99.7% removed, min det(J) = +0.507, no new concavity
-            60%       : 62.8% removed, min det(J) = +0.704, no new concavity
-            silhouette roughness |h''| 0.0053 -> 0.0024    <- 2.2x SMOOTHER
-                                                              than the
-                                                              untouched nose
-
-    A second, deliberately harder fixture was used during development (not
-    reproduced here, since it needs a full photographic renderer): a lateral
-    profile with a gradient studio backdrop, textured/shaded skin, pulled-back
-    hair overlapping the forehead, brow ridge, nostril and lips, and landmarks
-    that reported the bridge as 2.6px CONCAVE where the true silhouette bulged
-    13.3px convex -- a 119% landmark error. On that fixture the tracer reached
-    100% confidence, measured 9.6px of hump, and ran at full field strength with
-    min det(J) = +0.450. Three defects were found and fixed only because of it:
-    the search corridor being too narrow and symmetric, the tracer locking onto
-    the hairline, and the curvature term in the old per-sample-normal field
-    formulation (see the CHORD FRAME note in build_dorsal_reduction_field).
+    Returns a dict of {image_bgr, landmarks, scale_anchor, hump_px}.
     """
     height, width, scale = 520, 420, 340.0
     radix = np.array([210.0, 150.0])
@@ -3792,6 +3771,59 @@ def _self_test_dorsal_reduction() -> None:
     landmarks[31] = (292.0, 276.0)
     landmarks[33] = (280.0, 284.0)
     landmarks[51] = (286.0, 300.0)
+
+    return {
+        "image_bgr": image_bgr,
+        "landmarks": landmarks,
+        "scale_anchor": scale,
+        "hump_px": hump_px,
+    }
+
+
+def _self_test_dorsal_reduction() -> None:
+    """
+    Synthetic end-to-end check of the rewrite, runnable with no photo, no GPU
+    and no model weights. Renders a profile-like figure with a KNOWN dorsal
+    hump whose landmarks deliberately under-report that hump by 65% (which is
+    how a 3DMM fit regularised toward the mean face actually behaves), then
+    re-traces the silhouette of the warped output and reports:
+
+        * how much of the convexity was removed,
+        * whether any NEW concavity appeared (the saddle/"hole" symptom),
+        * min det(J) (a fold, i.e. a tear, at <= 0).
+
+    Reference numbers from this test during development, 11px ground-truth
+    hump on a 340px scale_anchor:
+
+        v2 (translated Gaussian blob, sigma 9.5px)
+            slider -3 : 27% removed, min det(J) = +0.513
+            slider -6 : 46% removed, min det(J) = +0.026  <- 3% from a tear
+            silhouette roughness |h''| 0.0053 -> 0.0155    <- 2.9x WORSE
+                                                              == the "hole"
+        v3 (this implementation)
+            100%      : 99.7% removed, min det(J) = +0.507, no new concavity
+            60%       : 62.8% removed, min det(J) = +0.704, no new concavity
+            silhouette roughness |h''| 0.0053 -> 0.0024    <- 2.2x SMOOTHER
+                                                              than the
+                                                              untouched nose
+
+    A second, deliberately harder fixture was used during development (not
+    reproduced here, since it needs a full photographic renderer): a lateral
+    profile with a gradient studio backdrop, textured/shaded skin, pulled-back
+    hair overlapping the forehead, brow ridge, nostril and lips, and landmarks
+    that reported the bridge as 2.6px CONCAVE where the true silhouette bulged
+    13.3px convex -- a 119% landmark error. On that fixture the tracer reached
+    100% confidence, measured 9.6px of hump, and ran at full field strength with
+    min det(J) = +0.450. Three defects were found and fixed only because of it:
+    the search corridor being too narrow and symmetric, the tracer locking onto
+    the hairline, and the curvature term in the old per-sample-normal field
+    formulation (see the CHORD FRAME note in build_dorsal_reduction_field).
+    """
+    fixture = build_synthetic_profile_fixture()
+    image_bgr = fixture["image_bgr"]
+    landmarks = fixture["landmarks"]
+    scale = fixture["scale_anchor"]
+    hump_px = fixture["hump_px"]
 
     def peak_convexity(img_bgr: np.ndarray) -> Tuple[float, float]:
         prior = _bridge_prior_curve(landmarks, [27, 28, 29], 27, 30, DORSAL_TRACE_SAMPLES)
@@ -6592,11 +6624,439 @@ if RUN_STANDALONE_PHASE_DEMOS:
 
 # Pure-arithmetic check over KINEMATIC_MAP: no photo, no weights, no GPU, and a
 # few microseconds, so unlike the two above it runs UNCONDITIONALLY at import.
+# ==============================================================================
+# BIT-IDENTICAL NOSE REGRESSION -- the guard rail for the region refactor
+# ==============================================================================
+# The region-driven refactor (REGION_REGISTRY / resolve_region_mask /
+# apply_facial_edit) rewrites the control flow around every one of the eleven
+# nose parameters. Its PRIME acceptance criterion is that it changes nothing:
+# the same parameters, on the same face, must produce the same bytes out.
+#
+# "Looks the same" is not a test. A sign flip on a 0.15 kinematic weight, an
+# accumulation reordered so float addition rounds differently, a mask
+# multiplied in a different order -- none of those are visible in a render and
+# all of them are regressions. So this compares SHA-256 of the raw output
+# buffers, and it was written and frozen from the pre-refactor baseline commit
+# before a single line of the refactor was typed.
+#
+# Fixture provenance, stated plainly because it bounds what this proves: the
+# faces below are SYNTHETIC. /00-recon had no reference photo, so no landmark
+# index in this file is anatomically verified (landmark_atlas.py carries
+# verified=False on every entry, and RISKS.md #1 is still open). This suite
+# therefore proves the refactor preserved the CODE's behaviour exactly. It
+# proves nothing about whether that behaviour is anatomically right -- that
+# still needs verify_atlas() run against real images.
+# ==============================================================================
+
+# mediapipe topology, copied from /00-recon's landmark_atlas.py, where each of
+# these lists was decomposed out of a real FACEMESH_* connection set in-session
+# rather than recalled from memory. The COORDINATES assigned to them below are
+# synthetic; the MEMBERSHIP is mediapipe's own.
+SYNTH_VERMILION_OUTER: List[int] = [
+    0, 17, 37, 39, 40, 61, 84, 91, 146, 181, 185, 267, 269, 270, 291, 314,
+    321, 375, 405, 409,
+]
+SYNTH_VERMILION_INNER: List[int] = [
+    13, 14, 78, 80, 81, 82, 87, 88, 95, 178, 191, 308, 310, 311, 312, 317,
+    318, 324, 402, 415,
+]
+SYNTH_EYE_LEFT: List[int] = [
+    249, 263, 362, 373, 374, 380, 381, 382, 384, 385, 386, 387, 388, 390,
+    398, 466,
+]
+SYNTH_EYE_RIGHT: List[int] = [
+    7, 33, 133, 144, 145, 153, 154, 155, 157, 158, 159, 160, 161, 163, 173,
+    246,
+]
+SYNTH_FACE_OVAL: List[int] = [
+    152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54,
+    103, 67, 109, 10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
+    397, 365, 379, 378, 400, 377,
+]
+
+# The frontal anchors this file actually indexes, placed so the relationships
+# the warp code relies on hold: menton below glabella, ala lateral of the
+# midline but medial of the inner canthi, philtrum base below the columella.
+_SYNTH_FRONTAL_ANCHORS: Dict[int, Tuple[float, float]] = {
+    6:   (240.0, 225.0),   # FRONTAL_GLABELLA_IDX  -- scale-anchor top
+    152: (240.0, 505.0),   # FRONTAL_MENTON_IDX    -- scale-anchor bottom (280px)
+    1:   (240.0, 330.0),   # NOSE_TIP_IDX
+    2:   (240.0, 352.0),   # FRONTAL_COLUMELLA_BASE_IDX
+    168: (240.0, 205.0),   # DORSUM_HEIGHT_LANDMARKS[0]
+    197: (240.0, 252.0),   # DORSUM_HEIGHT_LANDMARKS[2]
+    44:  (222.0, 332.0),   # TIP_WIDTH_LANDMARKS[0]
+    274: (258.0, 332.0),   # TIP_WIDTH_LANDMARKS[1]
+    45:  (226.0, 310.0),   # DORSUM_WIDTH_LANDMARKS[0]
+    275: (254.0, 310.0),   # DORSUM_WIDTH_LANDMARKS[1]
+    129: (215.0, 342.0),   # ALAR_WIDTH_LANDMARKS[0]
+    358: (265.0, 342.0),   # ALAR_WIDTH_LANDMARKS[1]
+    164: (240.0, 372.0),   # UPPER_LIP_PROTECTION_IDX (philtrum base)
+    33:  (178.0, 250.0),   # IPD_LANDMARKS[0]  -- outer canthus
+    263: (302.0, 250.0),   # IPD_LANDMARKS[1]  -- outer canthus
+    133: (216.0, 252.0),   # INNER_EYE_CORNER_LANDMARKS[0]
+    362: (264.0, 252.0),   # INNER_EYE_CORNER_LANDMARKS[1]
+}
+
+SYNTH_FRONTAL_SHAPE: Tuple[int, int] = (600, 480)   # (h, w)
+
+
+def _synth_ellipse_loop(cx: float, cy: float, rx: float, ry: float, n: int,
+                        phase: float = 0.0) -> np.ndarray:
+    """n points around an ellipse, used to give the named mediapipe loops a
+    real closed-polygon shape instead of a scatter."""
+    t = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False) + phase
+    return np.stack([cx + rx * np.cos(t), cy + ry * np.sin(t)], axis=1)
+
+
+def build_synthetic_frontal_fixture() -> Dict[str, Any]:
+    """
+    A full 468-point frontal landmark set plus a matching BGR image.
+
+    The named groups are laid out as real closed loops so that polygon fills,
+    point-in-polygon tests and the ROI/lock machinery have something
+    geometrically meaningful to work on. Indices in no named group are never
+    read by any code path under test; they are filled from a seeded RNG inside
+    the face oval so the array is complete and reproducible rather than
+    half-zero (a (0, 0) landmark silently drags a Gaussian into the corner of
+    the image, which would make a fold-guard result meaningless).
+
+    The image carries pore-scale noise on purpose. cv2.remap over a flat
+    region is the identity almost everywhere, which would make a byte-identity
+    check pass vacuously; texture means a sub-pixel displacement anywhere in
+    the ROI shows up as changed bytes.
+    """
+    points = np.zeros((468, 2), dtype=np.float64)
+
+    # Unnamed filler first, so every named group below overwrites it.
+    rng = np.random.default_rng(20240201)
+    angles = rng.uniform(0.0, 2.0 * np.pi, 468)
+    radii = np.sqrt(rng.uniform(0.0, 1.0, 468))
+    points[:, 0] = 240.0 + 120.0 * radii * np.cos(angles)
+    points[:, 1] = 355.0 + 160.0 * radii * np.sin(angles)
+
+    oval = _synth_ellipse_loop(240.0, 350.0, 132.0, 172.0, len(SYNTH_FACE_OVAL),
+                               phase=np.pi / 2.0)
+    for slot, idx in enumerate(SYNTH_FACE_OVAL):
+        points[idx] = oval[slot]
+
+    outer = _synth_ellipse_loop(240.0, 408.0, 46.0, 22.0, len(SYNTH_VERMILION_OUTER))
+    for slot, idx in enumerate(SYNTH_VERMILION_OUTER):
+        points[idx] = outer[slot]
+    inner = _synth_ellipse_loop(240.0, 408.0, 30.0, 10.0, len(SYNTH_VERMILION_INNER))
+    for slot, idx in enumerate(SYNTH_VERMILION_INNER):
+        points[idx] = inner[slot]
+
+    eye_r = _synth_ellipse_loop(197.0, 250.0, 24.0, 11.0, len(SYNTH_EYE_RIGHT))
+    for slot, idx in enumerate(SYNTH_EYE_RIGHT):
+        points[idx] = eye_r[slot]
+    eye_l = _synth_ellipse_loop(283.0, 250.0, 24.0, 11.0, len(SYNTH_EYE_LEFT))
+    for slot, idx in enumerate(SYNTH_EYE_LEFT):
+        points[idx] = eye_l[slot]
+
+    # Named anchors last: several of them (33/263/133/362) are also members of
+    # the eye loops, and the anchor position is the one the warp code reads.
+    for idx, point in _SYNTH_FRONTAL_ANCHORS.items():
+        points[idx] = point
+
+    height, width = SYNTH_FRONTAL_SHAPE
+    image = np.zeros((height, width, 3), dtype=np.float32)
+    image[:, :] = (196.0, 198.0, 201.0)
+    cv2.ellipse(image, (240, 350), (132, 172), 0, 0, 360, (150.0, 172.0, 205.0), -1)
+    cv2.ellipse(image, (240, 300), (34, 62), 0, 0, 360, (158.0, 180.0, 212.0), -1)
+    cv2.ellipse(image, (197, 250), (24, 11), 0, 0, 360, (232.0, 234.0, 236.0), -1)
+    cv2.ellipse(image, (283, 250), (24, 11), 0, 0, 360, (232.0, 234.0, 236.0), -1)
+    cv2.circle(image, (197, 250), 7, (58.0, 48.0, 42.0), -1)
+    cv2.circle(image, (283, 250), 7, (58.0, 48.0, 42.0), -1)
+    cv2.ellipse(image, (240, 408), (46, 22), 0, 0, 360, (108.0, 112.0, 176.0), -1)
+    cv2.ellipse(image, (240, 408), (30, 10), 0, 0, 360, (48.0, 44.0, 62.0), -1)
+    cv2.ellipse(image, (222, 344), (9, 6), 0, 0, 360, (44.0, 46.0, 58.0), -1)
+    cv2.ellipse(image, (258, 344), (9, 6), 0, 0, 360, (44.0, 46.0, 58.0), -1)
+    image = cv2.GaussianBlur(image, (0, 0), 1.2)
+    noise = np.random.default_rng(20240202).normal(0.0, 3.1, image.shape)
+    image_bgr = np.clip(image + noise, 0, 255).astype(np.uint8)
+
+    return {
+        "image_bgr": image_bgr,
+        "landmarks": [(float(x), float(y)) for x, y in points],
+        "scale_anchor": float(abs(_SYNTH_FRONTAL_ANCHORS[152][1]
+                                  - _SYNTH_FRONTAL_ANCHORS[6][1])),
+    }
+
+
+SYNTH_MESH_N_U: int = 96
+SYNTH_MESH_N_V: int = 72
+
+
+def _synth_nearest_vertex(vertices: np.ndarray, target: np.ndarray) -> int:
+    delta = vertices - target
+    return int(np.argmin(np.einsum("ij,ij->i", delta, delta)))
+
+
+def _synth_mesh_keypoints(vertices: np.ndarray) -> np.ndarray:
+    """
+    68 keypoint vertex indices, resolved by NEAREST VERTEX to an anatomical
+    target rather than hardcoded. Same "derive it, never assert an index"
+    discipline the rest of this file follows (see _resolve_dorsal_segment
+    picking the radix as an image extremum instead of trusting landmark 27).
+
+    Only the indices this file reads are placed meaningfully: 8 menton,
+    27 radix/glabella, 28/29 bridge, 30 tip, 31 alar base, 33 columella base,
+    36/39/42/45 canthi, 48/51/54 mouth. The rest are spread across the mesh so
+    the array is a real length-68 index array.
+    """
+    kvi = np.zeros(68, dtype=np.int64)
+    targets: Dict[int, np.ndarray] = {
+        8:  np.array([0.0, -88.0, 30.0]),
+        27: np.array([0.0, 40.0, 62.0]),
+        28: np.array([0.0, 30.0, 72.0]),
+        29: np.array([0.0, 20.0, 80.0]),
+        30: np.array([0.0, 8.0, 92.0]),
+        31: np.array([-11.0, -2.0, 74.0]),
+        33: np.array([0.0, -4.0, 78.0]),
+        36: np.array([-40.0, 44.0, 40.0]),
+        39: np.array([-16.0, 46.0, 55.0]),
+        42: np.array([16.0, 46.0, 55.0]),
+        45: np.array([40.0, 44.0, 40.0]),
+        48: np.array([-22.0, -40.0, 62.0]),
+        51: np.array([0.0, -32.0, 70.0]),
+        54: np.array([22.0, -40.0, 62.0]),
+    }
+    for idx, target in targets.items():
+        kvi[idx] = _synth_nearest_vertex(vertices, target)
+    spare = np.linspace(0, vertices.shape[0] - 1, 68).astype(np.int64)
+    for idx in range(68):
+        if idx not in targets:
+            kvi[idx] = spare[idx]
+    return kvi
+
+
+def build_synthetic_dense_mesh(hump_mm: float = 5.0) -> Dict[str, Any]:
+    """
+    An ellipsoidal head with a protruding nose and a dorsal hump, tessellated
+    as a UV grid so `triangles` is a real manifold and count_flipped_triangles()
+    has genuine normals to compare.
+
+    _build_b2_test_fixture() is the higher-fidelity fixture and stays the one
+    to prefer, but it unpickles 3DDFA_V2's BFM basis from disk -- a network
+    download this suite is required to run without (CLAUDE.md §5.1). This is
+    the offline stand-in, with the same interface.
+    """
+    u = np.linspace(-np.pi / 2.0, np.pi / 2.0, SYNTH_MESH_N_U)
+    v = np.linspace(-1.0, 1.0, SYNTH_MESH_N_V)
+    uu, vv = np.meshgrid(u, v, indexing="ij")
+
+    common = np.sqrt(np.clip(1.0 - vv ** 2, 0.0, None) + 0.06)
+    x = 62.0 * np.sin(uu) * common
+    y = 92.0 * vv
+    z = 66.0 * np.cos(uu) * common
+    z = z + 26.0 * np.exp(-0.5 * ((vv - 0.10) / 0.17) ** 2) * np.exp(-0.5 * (uu / 0.20) ** 2)
+    if hump_mm:
+        z = z + float(hump_mm) * 1.35 * (
+            np.exp(-0.5 * ((vv - 0.26) / 0.055) ** 2) * np.exp(-0.5 * (uu / 0.16) ** 2)
+        )
+
+    vertices = np.stack([x.ravel(), y.ravel(), z.ravel()], axis=1).astype(np.float64)
+
+    faces: List[Tuple[int, int, int]] = []
+    for i in range(SYNTH_MESH_N_U - 1):
+        base_i, base_next = i * SYNTH_MESH_N_V, (i + 1) * SYNTH_MESH_N_V
+        for j in range(SYNTH_MESH_N_V - 1):
+            a, b = base_i + j, base_next + j
+            c, d = base_next + j + 1, base_i + j + 1
+            faces.append((a, b, c))
+            faces.append((a, c, d))
+
+    return {
+        "vertices": np.ascontiguousarray(vertices.astype(np.float32)),
+        "triangles": np.asarray(faces, dtype=np.int32),
+        "uv": np.zeros((vertices.shape[0], 2), np.float32),
+        "keypoint_vertex_indices": _synth_mesh_keypoints(vertices),
+        "param": np.zeros(62, np.float32),
+        "roi_box": [0.0, 0.0, 240.0, 240.0],
+    }
+
+
+NOSE_PARAM_NAMES: Tuple[str, ...] = (
+    "dorsum_height", "radix_depth", "dorsum_width", "alar_width",
+    "tip_rotation", "tip_projection", "hump_reduction", "tip_width",
+    "columella_lift", "supratip_break", "asymmetry_correction",
+)
+
+
+def nose_regression_cases(full: bool = True) -> List[Tuple[str, Dict[str, float]]]:
+    """
+    Every slider alone at a nominal value, alone at its own fold-free maximum,
+    alone negated, plus combinations up to all-sliders-at-maximum.
+
+    Single-slider cases are what localise a regression to one parameter. The
+    all-at-max case is what CLAUDE.md §5.3 requires the fold guard to survive.
+    Case NAMES are part of the frozen fixture's keys, so renaming or reordering
+    one invalidates the fixture loudly instead of silently comparing the wrong
+    pair.
+
+    full=False returns the import-time subset (see _self_test_nose_regression
+    for why the whole sweep does not run on every import).
+    """
+    cases: List[Tuple[str, Dict[str, float]]] = [("zero", {})]
+    for name in NOSE_PARAM_NAMES:
+        nominal = 70.0 if name == "hump_reduction" else 2.5
+        top = 100.0 if name == "hump_reduction" else max_fold_free_slider_pct(name)
+        cases.append((f"single_{name}_nominal", {name: nominal}))
+        cases.append((f"single_{name}_max", {name: top}))
+        if name != "hump_reduction":
+            cases.append((f"single_{name}_neg", {name: -nominal}))
+
+    cases.append(("combo_width_trio",
+                  {"dorsum_width": 2.0, "alar_width": 2.5, "tip_width": 1.8}))
+    cases.append(("combo_depth_trio",
+                  {"radix_depth": 2.2, "tip_projection": 2.0, "supratip_break": 1.2}))
+    cases.append(("combo_hump_and_friends",
+                  {"hump_reduction": 80.0, "dorsum_height": -2.0, "tip_rotation": 1.5}))
+    cases.append(("combo_all_nominal",
+                  {n: (70.0 if n == "hump_reduction" else 1.5) for n in NOSE_PARAM_NAMES}))
+    cases.append(("combo_all_max",
+                  {n: (100.0 if n == "hump_reduction" else max_fold_free_slider_pct(n))
+                   for n in NOSE_PARAM_NAMES}))
+
+    if full:
+        return cases
+    keep = {"zero", "combo_all_nominal", "combo_all_max", "combo_hump_and_friends",
+            "single_hump_reduction_max", "single_asymmetry_correction_max",
+            "single_radix_depth_max", "single_supratip_break_max"}
+    return [case for case in cases if case[0] in keep]
+
+
+NOSE_REGRESSION_FIXTURE: str = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "tests", "fixtures",
+    "nose_baseline.json",
+)
+
+
+def compute_nose_regression_digests(full: bool = True) -> Dict[str, Dict[str, Any]]:
+    """
+    Runs every case through both 2D views and the 3D mesh and returns
+    SHA-256 of the raw output buffers, plus a few scalars so a failure can say
+    HOW the output moved rather than only that it did.
+
+    Calls apply_facial_edit / apply_facial_edit_3d when the refactor has landed
+    and the pre-refactor names otherwise, resolved through globals() so the one
+    function body serves as both the baseline recorder and the post-refactor
+    check -- there is no second copy that could drift from the first.
+    """
+    import hashlib
+
+    edit_2d = globals().get("apply_facial_edit", None) or globals()["apply_rhinoplasty"]
+    edit_3d = globals().get("apply_facial_edit_3d", None) or globals()["apply_rhinoplasty_3d"]
+
+    frontal = build_synthetic_frontal_fixture()
+    profile = build_synthetic_profile_fixture()
+    mesh = build_synthetic_dense_mesh()
+
+    def summarise(array: np.ndarray) -> Dict[str, Any]:
+        contiguous = np.ascontiguousarray(array)
+        as_float = contiguous.astype(np.float64)
+        return {
+            "sha256": hashlib.sha256(contiguous.tobytes()).hexdigest(),
+            "shape": list(contiguous.shape),
+            "dtype": str(contiguous.dtype),
+            "mean": round(float(as_float.mean()), 9),
+            "max": round(float(as_float.max()), 9),
+            "min": round(float(as_float.min()), 9),
+        }
+
+    digests: Dict[str, Dict[str, Any]] = {}
+    for case_name, params in nose_regression_cases(full=full):
+        record: Dict[str, Any] = {}
+        record["frontal"] = summarise(edit_2d(
+            frontal["image_bgr"], frontal["landmarks"], dict(params),
+            view_type="frontal",
+        ))
+        record["profile"] = summarise(edit_2d(
+            profile["image_bgr"], profile["landmarks"], dict(params),
+            view_type="profile",
+        ))
+        record["mesh"] = summarise(edit_3d(mesh, dict(params)))
+        digests[case_name] = record
+    return digests
+
+
+def _self_test_nose_regression(full: Optional[bool] = None) -> None:
+    """
+    THE bit-identical check. Loads the digests frozen from the pre-refactor
+    baseline commit and asserts today's code still produces those exact bytes.
+
+    Scope of the import-time run: the full sweep is 45 cases x 3 pipelines and
+    takes minutes, which is not something to pay on every `import filler_sim`.
+    Import runs a subset chosen for blast radius (all-at-max, the hump path,
+    and the two single-view parameters); the full sweep runs when
+    FACESIM_FULL_SELFTEST=1 is set, and that is what CI and the refactor's
+    own acceptance run use. A subset that passes while the full sweep fails is
+    possible, so the full sweep is what "done" means -- not this default.
+
+    A missing fixture is reported, not silently tolerated: no fixture means
+    the regression is UNVERIFIED, and saying so is the difference between a
+    passing test and an absent one.
+    """
+    import json
+
+    if full is None:
+        full = os.environ.get("FACESIM_FULL_SELFTEST", "") not in ("", "0", "false")
+
+    if not os.path.isfile(NOSE_REGRESSION_FIXTURE):
+        print(f"⚠️ Nose regression NOT VERIFIED -- no frozen baseline at "
+              f"{NOSE_REGRESSION_FIXTURE}. Regenerate it from the baseline commit "
+              "with tests/freeze_nose_baseline.py before trusting any refactor of "
+              "the geometry core.")
+        return
+
+    with open(NOSE_REGRESSION_FIXTURE, "r", encoding="utf-8") as handle:
+        baseline = json.load(handle)["cases"]
+
+    current = compute_nose_regression_digests(full=full)
+
+    failures: List[str] = []
+    for case_name, record in current.items():
+        expected = baseline.get(case_name)
+        if expected is None:
+            failures.append(f"   {case_name:<34} no baseline entry (fixture is stale)")
+            continue
+        for pipeline in ("frontal", "profile", "mesh"):
+            got, want = record[pipeline], expected[pipeline]
+            if got["sha256"] == want["sha256"]:
+                continue
+            failures.append(
+                f"   {case_name:<34} {pipeline:<8} sha256 {got['sha256'][:12]} != "
+                f"{want['sha256'][:12]}  (mean {got['mean']:+.6f} vs {want['mean']:+.6f}, "
+                f"max {got['max']:+.6f} vs {want['max']:+.6f})"
+            )
+
+    if failures:
+        raise AssertionError(
+            "Nose regression FAILED -- the refactor changed the shipped nose "
+            "behaviour:\n" + "\n".join(failures)
+            + "\n\nThis is the refactor's prime acceptance criterion "
+              "(/01-core-refactor). A byte difference here is not a rounding "
+              "detail to wave through: the eleven nose parameters are required "
+              "to behave EXACTLY as before (CLAUDE.md §4). Find the reordered "
+              "accumulation or the changed mask product; do not re-freeze the "
+              "fixture to make this pass."
+        )
+    scope = "full sweep" if full else "import subset"
+    print(f"✅ Nose regression ({scope}, {len(current)} cases x 3 pipelines): "
+          "bit-identical to the pre-refactor baseline.")
+
+
 # A depth-sign regression is silent everywhere else -- the renders still look
 # plausible, they just disagree with each other -- so it has to fail loudly at
 # the earliest possible moment. See the SIGN CONVENTION block above
 # KINEMATIC_MAP.
 _self_test_2d3d_depth_agreement()
+
+# The nose regression is the region refactor's prime acceptance criterion, so
+# it runs at import too. Only the subset -- see the function's own note on why
+# the full sweep is opt-in and why a passing subset is not the definition of
+# done.
+_self_test_nose_regression()
 
 
 # ------------------------------------------------------------------------------

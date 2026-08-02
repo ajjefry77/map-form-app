@@ -1,0 +1,1415 @@
+{
+ "cases": {
+  "combo_all_max": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.571041667,
+    "min": 32.0,
+    "sha256": "e06b3db5fbdde53e91b40476f58582d35b1326868d9dc8323fa4ac6a41e43fb3",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 99.109443665,
+    "mean": 11.813657303,
+    "min": -92.0,
+    "sha256": "ab802cb0cfe46075534bee45eb17c076ef5e50f8ecbb502a0eb33393824db395",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 237.0,
+    "mean": 218.190059524,
+    "min": 169.0,
+    "sha256": "6da7e6f5c99cc07b90efa24c7473fcd8242ae88b8d590ccf975ca71683dc621d",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "combo_all_nominal": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.584961806,
+    "min": 32.0,
+    "sha256": "ac76f09eb2111e86ddbb5ec0a26658130e9c957e0e2ca6a30cb79e1058572968",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 95.436912537,
+    "mean": 11.699316823,
+    "min": -92.0,
+    "sha256": "ca0174bd1f4a202bac91d09b899a9feea3757068870b99353d3fc98fbcc03509",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 237.0,
+    "mean": 218.157467949,
+    "min": 169.0,
+    "sha256": "3285ddae191dcaa25c2b2f88b3a5caafefb869de62d696aeaca0872e7bf0afee",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "combo_depth_trio": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.568456019,
+    "min": 32.0,
+    "sha256": "dc80a1510c237a6bc6f52fed2d1dbc541c119628f17f954a2ba25765bd6c1577",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 96.229820251,
+    "mean": 11.673864627,
+    "min": -92.0,
+    "sha256": "29d192b4645eb5ea7c4c4e63701a3abbf370f5b850525d74be66e532098e59de",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.04853022,
+    "min": 169.0,
+    "sha256": "2330ab1f5ef33c222c251218871d1bdf53f4d07d00c05417de43a58c4cab006e",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "combo_hump_and_friends": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.560905093,
+    "min": 32.0,
+    "sha256": "a6a4927f76c0e4b232a671b14c8f59d485217dc443adff496be9ed31a56eaae3",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.489448547,
+    "mean": 11.648966514,
+    "min": -92.0,
+    "sha256": "b48e85bf1da4bf813471a07b10cde5f15621bd379598ceff377ad9f4b92f87fc",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 237.0,
+    "mean": 218.425833333,
+    "min": 169.0,
+    "sha256": "66aefdcb2e7ea05155979db73cf2de0d2741f11167ef34663dde5db1cece04a6",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "combo_width_trio": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.591326389,
+    "min": 32.0,
+    "sha256": "6725a0868872cfe3f0ca45bb52f75de90d7dfbac5584f8e76d4bcae2bd1de5ea",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.630577087,
+    "mean": 11.660875852,
+    "min": -92.0,
+    "sha256": "55a93048206337e19ef66c74895d2ac712335f03e0840b85da785dca45432f23",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.194771062,
+    "min": 169.0,
+    "sha256": "4392aaa1570afe383fb371a39156b83819a6383fee861f640464475dd27a7535",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_alar_width_max": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.597790509,
+    "min": 32.0,
+    "sha256": "cbbe49f04605751f87ebc0a289853e948bbe65d4810debba436f8c5e9396a5da",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.630577087,
+    "mean": 11.660951851,
+    "min": -92.0,
+    "sha256": "457eaef108798f69483c768fcae257ef0ea934d507386c5f7bc9f609b980b77b",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.18360348,
+    "min": 169.0,
+    "sha256": "ed6209d44cad2e2307faef02b957b079060f6b2a75adae95a9f8ab076ad61598",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_alar_width_neg": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.580527778,
+    "min": 32.0,
+    "sha256": "fcc884cdcdef5d75d4b2ba86e313fff8623cac401896415d72b4925a7595bfb6",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.630607605,
+    "mean": 11.661738231,
+    "min": -92.0,
+    "sha256": "3b67cb70a28019dea3365e6a6c63aff9fdc7779b7a220eb8d14e2e14efada341",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.116817766,
+    "min": 169.0,
+    "sha256": "0336668b8e68dfdb027969f22c8bc0e1fa681555cc2a022df1eaf8ed6c0fce9b",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_alar_width_nominal": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.594423611,
+    "min": 32.0,
+    "sha256": "d707c7754aad34e5cb8fc7ad1041f0cf54cf38994cf092ca16eb8a57f3ea6925",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.630577087,
+    "mean": 11.661153306,
+    "min": -92.0,
+    "sha256": "a7c1d34a7cbee0deb7b883444cd25f51ebb3ddfb4d16eb8974ee39f6b2a65a43",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.158887363,
+    "min": 169.0,
+    "sha256": "4bb75cc5fd0192b3782544a39f7b5e8826859e49565650a555e265a53e0d4421",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_asymmetry_correction_max": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.5625625,
+    "min": 32.0,
+    "sha256": "d85916937c1171324ab7c115346c30e345e29e44b84779c8ca7619c1ae857b55",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.631072998,
+    "mean": 11.715759172,
+    "min": -92.0,
+    "sha256": "8f3250579d450b80255d6c6c663a1a22a4eb78b8cb497ca1e5b4e11dd831bfc3",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.137362637,
+    "min": 169.0,
+    "sha256": "2cad046267c581fa95e68c03e80b0b0094a02acd70dd8be2c429c6ebb9d88abb",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_asymmetry_correction_neg": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.571982639,
+    "min": 32.0,
+    "sha256": "d920bc6096f16b4aa84d17c7d6660b4f33788a7f4b51eccbb7262d743b114343",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.630371094,
+    "mean": 11.63881521,
+    "min": -92.0,
+    "sha256": "1bbbeecfe16d7a03aa6c70efe706ba25db6f46f3bb177289da0112123f8f4bc5",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.137362637,
+    "min": 169.0,
+    "sha256": "2cad046267c581fa95e68c03e80b0b0094a02acd70dd8be2c429c6ebb9d88abb",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_asymmetry_correction_nominal": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.572041667,
+    "min": 32.0,
+    "sha256": "09b45afa0e13f08ac7b504dfe31100c8e79decbf741a2b02bf4e1c309687d3b2",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.630783081,
+    "mean": 11.684076328,
+    "min": -92.0,
+    "sha256": "8ffa7c2fafe21679b68e3532260ff48eb46b65fe3f3fc15872fb4fe6615bb5a6",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.137362637,
+    "min": 169.0,
+    "sha256": "2cad046267c581fa95e68c03e80b0b0094a02acd70dd8be2c429c6ebb9d88abb",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_columella_lift_max": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.585699074,
+    "min": 32.0,
+    "sha256": "81e9eadaf40fa865f93939bf737f4a0915c1ae2dbe162d81a5caff7529be40e7",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.632720947,
+    "mean": 11.670530466,
+    "min": -92.0,
+    "sha256": "afd88a3021c56a61fb45a0d9775bd6c030ab0e867b186c7980869db8635d159d",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.139940476,
+    "min": 169.0,
+    "sha256": "b675f19ea543ccd7ff520be84cc44026741c63d21200e07136338ac4992bdf05",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_columella_lift_neg": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.563474537,
+    "min": 32.0,
+    "sha256": "521306b22931a3d1027bab9aebc049b7e0ba964561e130a681c0881234f1e480",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.629150391,
+    "mean": 11.655068605,
+    "min": -92.0,
+    "sha256": "fdcfce6afe6c297fb927d3c38f31c9faf15b1eac1c443f3c5cc6f107c52dbaf5",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.139107143,
+    "min": 169.0,
+    "sha256": "cf03b34bf394c87a39741e31f381822c6d1b419efd44d2ad3015606555de0c59",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_columella_lift_nominal": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.585525463,
+    "min": 32.0,
+    "sha256": "67a4479b759c334a2aa851c52949aef1c7ac742271b8dceecb5110fc49f7f3c1",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.632080078,
+    "mean": 11.667822933,
+    "min": -92.0,
+    "sha256": "665ac06b61645bc2e0ed1faec8303f7763e8b0660ca15699a8378ffa4911fb9e",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.139862637,
+    "min": 169.0,
+    "sha256": "2dab562d17a7c389ee0503643e5850ea94db8b600138f14c092a2d69677d0086",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_dorsum_height_max": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.56340625,
+    "min": 32.0,
+    "sha256": "86386055d7ede3eb5354ebf171ecc01b4b0ab4b3baa49ebdbb122d06c29e48a7",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.663085938,
+    "mean": 11.699830822,
+    "min": -92.0,
+    "sha256": "acd64241f2be0cf4ca1a39de617b91f425fd7404640edd29cbf483186d942322",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 237.0,
+    "mean": 217.750315934,
+    "min": 169.0,
+    "sha256": "7d444c0d6c06914496139ff6dfb3c060d5a32432c26ca5e5d3c1c60c79ab2f7a",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_dorsum_height_neg": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.57725463,
+    "min": 32.0,
+    "sha256": "1a3eee7b94cd35260970b156892bda22dfd70e9077945b297762de0f66f43727",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.616264343,
+    "mean": 11.64420093,
+    "min": -92.0,
+    "sha256": "bf524a659a90a54f16999fcce2b2e8b53beed06fa334d6b826eb58664f7d60fa",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.326167582,
+    "min": 169.0,
+    "sha256": "90cb7e6c1691442d5a73963f04ffea72f7f8444d7125dc4305be2122510cb15c",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_dorsum_height_nominal": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.566041667,
+    "min": 32.0,
+    "sha256": "0b027be61249abd82036afd6c4e4e34a6d3f43402390a145f4e0837ede12fc7c",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.645179749,
+    "mean": 11.678690608,
+    "min": -92.0,
+    "sha256": "99b1697a8ad1c3fcd3c3793d092c1bd2ae06a258baf2ca229e079fd28684ae20",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 237.0,
+    "mean": 217.946872711,
+    "min": 169.0,
+    "sha256": "c8d28c81f09d7677045d628c760c3116ec054a7796c2ca4f414c385d3546d57b",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_dorsum_width_max": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.562596065,
+    "min": 32.0,
+    "sha256": "e2be7517ee660e981c2270bbb015dce603344c4260bd05ddcebfc2e930678291",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.630577087,
+    "mean": 11.661353313,
+    "min": -92.0,
+    "sha256": "11781f978355fa3b3ee9ebbeeedf10ec8339fd4a6db14bf6f44c9d99c3d36754",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.189285714,
+    "min": 169.0,
+    "sha256": "d3142a630b547f8001026d97d9545b4852a48823af6db6221dccc67d9dcc8c49",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_dorsum_width_neg": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.57465625,
+    "min": 32.0,
+    "sha256": "a409b2c74694a42dc4f33478ba4627017fd4f3a1c7217d4f683502d26f373678",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.630577087,
+    "mean": 11.661500516,
+    "min": -92.0,
+    "sha256": "2cce22166a05d7d2eed8c83d51c44f72ab2daf1f8479242c93c9bf05b923c50b",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.112916667,
+    "min": 169.0,
+    "sha256": "6e2a1c9bd987e881f6866960987503b30dd085d00774e16d289b96a744b27d37",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_dorsum_width_nominal": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.566152778,
+    "min": 32.0,
+    "sha256": "3a9ccdb3dd21dae66dacf71e99be038b0373835dc7a1f73b6f901405117a8bee",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.630577087,
+    "mean": 11.661391022,
+    "min": -92.0,
+    "sha256": "a49319db478fd04fd8800b0fd74a37f4993e6ad82d05a42a629f1e4c8bec542b",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.162495421,
+    "min": 169.0,
+    "sha256": "5f00c4d9f1cb007daaf6dcfe64d38d004f02d5e903cc52eecfbd60f521bd50d3",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_hump_reduction_max": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.568821759,
+    "min": 32.0,
+    "sha256": "b765c8aa524aed435d6a2ac69eb3c86b3387c9ae36b34297bb9f71ee59b490ce",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.630577087,
+    "mean": 11.65231176,
+    "min": -92.0,
+    "sha256": "8e3d0524436c2eaacbf016668841c36d3762a2de5e9dc47cb6b4442b9db7f3b2",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.321405678,
+    "min": 169.0,
+    "sha256": "b5b2778ef4e05803479e48421f352a0e58b102818ce827cd4e1b93af74e2916c",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_hump_reduction_nominal": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.569613426,
+    "min": 32.0,
+    "sha256": "4f1407ee24b300b79cd9d19f34aca54002cba490bd95c4724a1849b9ddfef7ad",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.630577087,
+    "mean": 11.655051965,
+    "min": -92.0,
+    "sha256": "d2e28586ba662c250caf05cbbfa56aaff9934596708d165f98b962eceb2c8b80",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.265531136,
+    "min": 169.0,
+    "sha256": "5c557d97f4d011067ea2ad5938b2f10a4924b593703ffcb8bd72dc7653713a05",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_radix_depth_max": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.5710625,
+    "min": 32.0,
+    "sha256": "24d47bc500d167d7ae7664a8b1063adf27449b9d1dee2d6d4e1c1cd164d765bd",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.630577087,
+    "mean": 11.67364018,
+    "min": -92.0,
+    "sha256": "c90b1ec66a719cfa66cd3371f55d6cf1e2515996b01913aeddbd57cfdefa9894",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.069986264,
+    "min": 169.0,
+    "sha256": "c4d63b957354f589c7aa93c14e32f866441c1c24b695e899a0c7f928ee57c5e6",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_radix_depth_neg": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.5710625,
+    "min": 32.0,
+    "sha256": "24d47bc500d167d7ae7664a8b1063adf27449b9d1dee2d6d4e1c1cd164d765bd",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.630577087,
+    "mean": 11.654355991,
+    "min": -92.0,
+    "sha256": "e7103bf518ccb72cbb7c2af8252dfd55b1e2e47660a497d8219e06a539e32118",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.183063187,
+    "min": 169.0,
+    "sha256": "35cd850c1a466a5b3bc9567bd502b7fc886b320e38bdd99a4c20fb8ba59667f1",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_radix_depth_nominal": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.5710625,
+    "min": 32.0,
+    "sha256": "24d47bc500d167d7ae7664a8b1063adf27449b9d1dee2d6d4e1c1cd164d765bd",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.630577087,
+    "mean": 11.668535549,
+    "min": -92.0,
+    "sha256": "b710ad9d2f0fd596fee3c9beb9f37230ef47e3bd7ddfb08d330d4513803edb9e",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.082161172,
+    "min": 169.0,
+    "sha256": "f67f28a12b4e0328bd9f9ee550202f7a2b958363d6f3e783d62852e67129a76c",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_supratip_break_max": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.5710625,
+    "min": 32.0,
+    "sha256": "24d47bc500d167d7ae7664a8b1063adf27449b9d1dee2d6d4e1c1cd164d765bd",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.533836365,
+    "mean": 11.658496633,
+    "min": -92.0,
+    "sha256": "9c978cd12062df333cb07ef5595282710d6637d3ef56a78c3c7f428308f0d48a",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.194830586,
+    "min": 169.0,
+    "sha256": "817e2f997166b03b08449f5ed9bf33b2953593a922d9e56ce090631dab156b30",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_supratip_break_neg": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.5710625,
+    "min": 32.0,
+    "sha256": "24d47bc500d167d7ae7664a8b1063adf27449b9d1dee2d6d4e1c1cd164d765bd",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.781570435,
+    "mean": 11.663930007,
+    "min": -92.0,
+    "sha256": "5ec95c8994fe5db469c30e0211aebc0486680b37c6fff723a4a74a33b99a8fb5",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.09257326,
+    "min": 169.0,
+    "sha256": "ce52c8883aaecff28bf21295a14b2902a91048de468233c8f07b40ebe3708297",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_supratip_break_nominal": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.5710625,
+    "min": 32.0,
+    "sha256": "24d47bc500d167d7ae7664a8b1063adf27449b9d1dee2d6d4e1c1cd164d765bd",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.549087524,
+    "mean": 11.658961532,
+    "min": -92.0,
+    "sha256": "48930f7715fffeee513e016086a205efbcda8127d0b80ef882b2258fa8ab3426",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.18635989,
+    "min": 169.0,
+    "sha256": "2f11b564d368610f9758d187dff8137b1d8a319a17830918bfc46a2cc43fabe6",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_tip_projection_max": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.563592593,
+    "min": 32.0,
+    "sha256": "7a21eff4c2a77c5dc21e39107bff3509387dd1b8694f8c255fff2c5576036409",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 99.705734253,
+    "mean": 11.678402018,
+    "min": -92.0,
+    "sha256": "4024aac898d0634ce6fb0aa2a7c6e086a4b1edc008cc4279c36b0acb2cb34ea8",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.006204212,
+    "min": 169.0,
+    "sha256": "3d6bc9f41d946e9b34b67c28e0fd8816eaf016ffdbe4a56f35cc949bfdbeb405",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_tip_projection_neg": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.574023148,
+    "min": 32.0,
+    "sha256": "3ec7d4cde4d0f88031b5822ba134e56b08583f9396d4980cb8bc388358dff4f0",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 92.0,
+    "mean": 11.652230417,
+    "min": -92.0,
+    "sha256": "c9365c2f09bc3be8101897770f7473fdcf8a55c8c19e62f64db06dddaeffa30b",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.218447802,
+    "min": 169.0,
+    "sha256": "839185198c0c60356c5d97954af4584e519f5635cd80248c5c369824dfe7aea5",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_tip_projection_nominal": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.567763889,
+    "min": 32.0,
+    "sha256": "00ef0bc556341bb22630fff721a8f582e81ed1914184f06538f682f0dac77d50",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 96.932289124,
+    "mean": 11.670661122,
+    "min": -92.0,
+    "sha256": "724c1d5af7a7491a00c86c1a8032843b6f74d51669caaf27adc9eb7124f71425",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.060114469,
+    "min": 169.0,
+    "sha256": "299bd2c57cdcee7f3d100f0c0c0a4d67d4fd3d66312ef8ac29319793e8ffe63e",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_tip_rotation_max": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.549862269,
+    "min": 32.0,
+    "sha256": "eb5a4ee96a0c0b515fb64ed59c69fafc2939a48258654c95d36cf41c686bbaeb",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.112815857,
+    "mean": 11.695941021,
+    "min": -92.0,
+    "sha256": "eef9da15a4d924a3fbb0956ffd4c431e128b112ab6a99dd1de96d078bee1c1ad",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.143681319,
+    "min": 169.0,
+    "sha256": "f2926de054be9dd78756394dce99df48c0f7a834130dd19e966d24d76cb23455",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_tip_rotation_neg": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.595666667,
+    "min": 32.0,
+    "sha256": "f737c1eef8fae9e9bf3971d4baaebbd7362590c356898381f99544817943401c",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.849983215,
+    "mean": 11.647072742,
+    "min": -92.0,
+    "sha256": "fcd8dc3d3a212368720f7f667f829ddb204643cb79bfb116252ac48b813f891b",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.153489011,
+    "min": 169.0,
+    "sha256": "509674ff43a2ec2acacc720c1325cb0a9953dc4ff874ba9535c1e44445c800b5",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_tip_rotation_nominal": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.552484954,
+    "min": 32.0,
+    "sha256": "9065155b5655e9a5bee469064326297dd5398a03665d6b65c2c5e4b87680a8a3",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.414840698,
+    "mean": 11.675818796,
+    "min": -92.0,
+    "sha256": "a9fb76c3faa47ff2e93262cbb6afce2a31e1212af5e7fa644522a641bfa093ba",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.138333333,
+    "min": 169.0,
+    "sha256": "5b1eb3d11747d5ba88206564afe4132c8af5e26345b95da295bb25d09970b732",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_tip_width_max": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.586775463,
+    "min": 32.0,
+    "sha256": "5562538fd0357021fe48a7c8d13f492d4e45b622b8790726d8aed53e965d2b9f",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.630577087,
+    "mean": 11.660897733,
+    "min": -92.0,
+    "sha256": "c72cf9917a72121859224e7f381d36d690fc0d52ff50dffcbfc517e028be44d0",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.175590659,
+    "min": 169.0,
+    "sha256": "1544d86a03b2f884f6f722ed6dd1fa0512a2d0420749a7d6aaff9977d63269cf",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_tip_width_neg": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.587311343,
+    "min": 32.0,
+    "sha256": "a2b89e5b172855fb4df4d3eb410d149468451a6561352ed90c8743c404b52ae9",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.631134033,
+    "mean": 11.66177028,
+    "min": -92.0,
+    "sha256": "0e4effea0e787f827d123ee6289e3633a5ff4a48847e0d6693504b097a502edf",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.115695971,
+    "min": 169.0,
+    "sha256": "438f6cd3fd200658a6830ba5aaff845cdf79280387e4f4f0c39b32bc591cbf32",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "single_tip_width_nominal": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.583357639,
+    "min": 32.0,
+    "sha256": "f709186cfce77fabdcbaa8a846d7a84d34abf251e55918bc2aca16f65877fa92",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.630577087,
+    "mean": 11.661121258,
+    "min": -92.0,
+    "sha256": "810476ddf26093670aee083b6741c2833e61ce52de11f880bb7cc9a4aaf44b0a",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.159674908,
+    "min": 169.0,
+    "sha256": "683a6d97251f0782bcefb5cbc982cb336ad16464b02602abb13090c9795027ad",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  },
+  "zero": {
+   "frontal": {
+    "dtype": "uint8",
+    "max": 244.0,
+    "mean": 191.5710625,
+    "min": 32.0,
+    "sha256": "24d47bc500d167d7ae7664a8b1063adf27449b9d1dee2d6d4e1c1cd164d765bd",
+    "shape": [
+     600,
+     480,
+     3
+    ]
+   },
+   "mesh": {
+    "dtype": "float32",
+    "max": 93.630577087,
+    "mean": 11.661445769,
+    "min": -92.0,
+    "sha256": "dc785637770703dad2bf5d7f7925bf3f09fd0eca6e09f25cc721ee245bbe46dd",
+    "shape": [
+     6912,
+     3
+    ]
+   },
+   "profile": {
+    "dtype": "uint8",
+    "max": 238.0,
+    "mean": 218.137362637,
+    "min": 169.0,
+    "sha256": "2cad046267c581fa95e68c03e80b0b0094a02acd70dd8be2c429c6ebb9d88abb",
+    "shape": [
+     520,
+     420,
+     3
+    ]
+   }
+  }
+ },
+ "n_cases": 38,
+ "numpy": "2.4.6",
+ "opencv": "5.0.0",
+ "python": "3.11.15",
+ "recorded_from_commit": "c3095b6d4d0fa76cf02d71bf59c092a22a6bfa93"
+}
