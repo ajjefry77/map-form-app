@@ -18,7 +18,18 @@ import os as _os
 # Set RHINO_SKIP_ENV_SETUP=1 to skip the installs entirely on a machine whose
 # environment is already prepared -- re-resolving these packages costs minutes
 # per run and is pure waste once they are present.
-SKIP_ENV_SETUP: bool = _os.environ.get("RHINO_SKIP_ENV_SETUP", "") not in ("", "0", "false")
+# RENAMED (CLAUDE.md §4): FACESIM_SKIP_ENV_SETUP. The old spelling is still
+# read so existing runners and CI jobs do not silently start reinstalling the
+# dependency set on every run -- a rename that turns a skip flag into a no-op
+# fails quietly and expensively.
+def _skip_env_setup_requested() -> bool:
+    for name in ("FACESIM_SKIP_ENV_SETUP", "RHINO_SKIP_ENV_SETUP"):
+        if _os.environ.get(name, "") not in ("", "0", "false"):
+            return True
+    return False
+
+
+SKIP_ENV_SETUP: bool = _skip_env_setup_requested()
 
 
 def _pip(*args: str) -> None:
@@ -46,27 +57,52 @@ import threading   # audit E2: guards the UV-bake-LUT lazy init against the
 
 THREEDDFA_ROOT = os.path.abspath("3DDFA_V2")
 
-if not os.path.isdir(THREEDDFA_ROOT):
+# FIX (region refactor): the skip flag used to gate ONLY the _pip calls above
+# -- this clone and the Cython build below ran unconditionally, guarded just by
+# "is it already on disk". So "skip env setup" did not actually mean "skip
+# environment setup", and `import filler_sim` on a machine with no network (or
+# no git, or no compiler) failed at import even with the flag set. CLAUDE.md
+# §5.1 requires the import to succeed with FACESIM_SKIP_ENV_SETUP=1 and no GPU,
+# and "no network" is part of what that flag has always claimed to promise.
+# Documented in ARCHITECTURE.md's Phase 0 section and RISKS.md #2.
+_THREEDDFA_PRESENT = os.path.isdir(THREEDDFA_ROOT)
+if not _THREEDDFA_PRESENT and not SKIP_ENV_SETUP:
     subprocess.run(["git", "clone", "--depth", "1",
                      "https://github.com/cleardusk/3DDFA_V2.git", THREEDDFA_ROOT], check=True)
+    _THREEDDFA_PRESENT = os.path.isdir(THREEDDFA_ROOT)
 
 # --- numpy 2.x / Cython 3.x compat patch ---
+# Only reachable when the checkout exists. The patch and the build are both
+# no-ops on a prepared machine, but they used to raise FileNotFoundError on an
+# unprepared one even with the skip flag set.
 nms_pyx = os.path.join(THREEDDFA_ROOT, "FaceBoxes/utils/nms/cpu_nms.pyx")
-src = open(nms_pyx).read()
-patched = (src.replace("np.float thresh", "float thresh")
-              .replace("np.int_t", "np.int64_t")
-              .replace("dtype=np.int)", "dtype=np.int64)"))
-if patched != src:
-    open(nms_pyx, "w").write(patched)
+if _THREEDDFA_PRESENT and os.path.isfile(nms_pyx):
+    src = open(nms_pyx).read()
+    patched = (src.replace("np.float thresh", "float thresh")
+                  .replace("np.int_t", "np.int64_t")
+                  .replace("dtype=np.int)", "dtype=np.int64)"))
+    if patched != src:
+        open(nms_pyx, "w").write(patched)
 
-if not glob.glob(os.path.join(THREEDDFA_ROOT, "FaceBoxes/utils/nms/cpu_nms*.so")):
+if (_THREEDDFA_PRESENT and not SKIP_ENV_SETUP
+        and not glob.glob(os.path.join(THREEDDFA_ROOT, "FaceBoxes/utils/nms/cpu_nms*.so"))):
     subprocess.run(["sh", "./build_cpu_nms.sh"],
                     cwd=os.path.join(THREEDDFA_ROOT, "FaceBoxes"), check=True)
 
-if THREEDDFA_ROOT not in sys.path:
+if _THREEDDFA_PRESENT and THREEDDFA_ROOT not in sys.path:
     sys.path.insert(0, THREEDDFA_ROOT)
 
-print(f"✅ Environment & 3DDFA_V2 ready at {THREEDDFA_ROOT}")
+if _THREEDDFA_PRESENT:
+    print(f"✅ Environment & 3DDFA_V2 ready at {THREEDDFA_ROOT}")
+else:
+    # Not fatal: every 3DDFA entry point (load_3ddfa_pipeline,
+    # reconstruct_profile_full, _build_b2_test_fixture) imports from this tree
+    # lazily inside the function that needs it, so the geometry core, the
+    # self-tests and the region registry all work without it. Only the profile
+    # LANDMARK step does not.
+    print("ℹ️ 3DDFA_V2 checkout not present and env setup is skipped -- profile "
+          "landmark extraction and dense-mesh reconstruction are unavailable "
+          "this session. Geometry, regions and self-tests are unaffected.")
 
 # ==============================================================================
 # STRUCTURAL FIX: Phase 1/2/3, as given, each run a full standalone demo
@@ -3075,6 +3111,946 @@ def _resolve_profile_isolation_boundaries(
     }
 
 
+# ==============================================================================
+# MEDIAPIPE NAMED CONTOURS
+# ==============================================================================
+# These are not hand-picked indices and they are not recalled from memory --
+# which is the failure mode CLAUDE.md §6 forbids ("Never assert a landmark
+# index from memory. Derive and verify it."). Each list below is a connected
+# component of one of MediaPipe's own FACEMESH_* connection sets, decomposed
+# by graph walk during /00-recon against a real mediapipe==0.10.14 install; see
+# landmark_atlas.py's module header for the decomposition and its results
+# (FACEMESH_LIPS -> exactly two 20-point loops; each eye -> one 16-point loop;
+# FACEMESH_FACE_OVAL -> one 36-point cycle, ordered here from menton).
+#
+# WHAT THAT PROVES, AND WHAT IT DOES NOT: it proves these indices sit on the
+# structure MediaPipe itself names. It does NOT prove any of them is the
+# anatomically correct point on a given face -- landmark_atlas.py carries
+# verified=False on every entry because /00-recon had no reference photo. The
+# universal locks below only need the former (lock the region MediaPipe calls
+# "the eye"); anything that needs the latter must wait for verify_atlas().
+# ==============================================================================
+MEDIAPIPE_VERMILION_OUTER_LOOP: Tuple[int, ...] = (
+    0, 17, 37, 39, 40, 61, 84, 91, 146, 181, 185, 267, 269, 270, 291, 314,
+    321, 375, 405, 409,
+)
+MEDIAPIPE_VERMILION_INNER_LOOP: Tuple[int, ...] = (
+    13, 14, 78, 80, 81, 82, 87, 88, 95, 178, 191, 308, 310, 311, 312, 317,
+    318, 324, 402, 415,
+)
+MEDIAPIPE_EYE_LEFT_LOOP: Tuple[int, ...] = (
+    249, 263, 362, 373, 374, 380, 381, 382, 384, 385, 386, 387, 388, 390,
+    398, 466,
+)
+MEDIAPIPE_EYE_RIGHT_LOOP: Tuple[int, ...] = (
+    7, 33, 133, 144, 145, 153, 154, 155, 157, 158, 159, 160, 161, 163, 173,
+    246,
+)
+# Ordered by a real graph walk from index 152 (menton) around to 10 (top of
+# forehead) and back, so slicing this by position gives a contiguous arc.
+MEDIAPIPE_FACE_OVAL_LOOP: Tuple[int, ...] = (
+    152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54,
+    103, 67, 109, 10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
+    397, 365, 379, 378, 400, 377,
+)
+
+
+# ==============================================================================
+# REGION REGISTRY -- /01-core-refactor Deliverable 1
+# ==============================================================================
+# The reframe, in one sentence: this file's geometry core was written around
+# ONE region (the nose), and a filler simulator needs it to be written around
+# ANY region -- including the lips and the cheeks, which the current isolation
+# code actively locks OUT (everything below landmark 164, everything lateral to
+# the ala; see _resolve_isolation_boundaries_frontal_gm).
+#
+# Every region and every parameter is authored exactly ONCE, here. The UI, the
+# coverage report, the 3D path, the FLUX prompt selection and the tests all
+# READ this table; none of them re-state it. That is the same discipline
+# KINEMATIC_MAP already established for the (x, y, z) weights -- this extends
+# it from "one slider's direction" to "everything about one slider".
+#
+# WHAT THIS COMMIT DOES NOT DO: it adds no region. `REGION_REGISTRY` contains
+# the nose and nothing else, reproducing today's eleven sliders exactly, and
+# _self_test_nose_regression proves that byte-for-byte. Later commands append
+# regions; if one of them needs a field these dataclasses do not have, add the
+# field rather than special-casing downstream.
+#
+# ORDERING IS LOAD-BEARING, NOT COSMETIC. `RegionSpec.params` is consumed in
+# sequence by apply_facial_edit's dispatch loop, and the loop accumulates with
+# `total_dx = total_dx + contribution`. Float addition is not associative, so
+# reordering this tuple changes the last bits of the output. The order below is
+# the order of the eleven hand-written blocks it replaced (tip_rotation first,
+# asymmetry_correction last). Do not sort it.
+# ==============================================================================
+
+from dataclasses import dataclass, field as _dataclass_field
+from typing import Callable, Sequence, Union
+
+# An "anchor token" names one landmark WITHOUT committing to a topology:
+#   int            -> a MediaPipe 468-point index, used as-is (frontal)
+#   str            -> a PROFILE_LANDMARK_MAP key (profile 68-pt)
+#   (str, int)     -> element `int` of a PROFILE_LANDMARK_MAP list entry,
+#                     e.g. ("dorsum_bridge", 1) == the mid-bridge point
+# This is what lets one ParamSpec serve both cameras without the parameter
+# being authored twice (CLAUDE.md I6).
+AnchorToken = Union[int, str, Tuple[str, int]]
+
+
+def _resolve_anchor_token(token: AnchorToken) -> int:
+    """One anchor token -> one landmark index in that view's own topology."""
+    if isinstance(token, (int, np.integer)):
+        return int(token)
+    if isinstance(token, str):
+        value = PROFILE_LANDMARK_MAP[token]
+        if isinstance(value, list):
+            raise TypeError(
+                f"PROFILE_LANDMARK_MAP[{token!r}] is a list; index it explicitly "
+                f"as ({token!r}, i) so the choice of point is visible in the registry."
+            )
+        return int(value)
+    key, offset = token
+    return int(PROFILE_LANDMARK_MAP[key][offset])
+
+
+@dataclass(frozen=True)
+class AnchorSpec:
+    """
+    Where a parameter pushes from, in each view.
+
+    `mode` distinguishes the three shapes the existing eleven blocks use:
+      "point" -- one Gaussian at one landmark.
+      "stack" -- several Gaussians combined with _smooth_max_stack (NOT
+                 np.max: see that function's docstring for the measured
+                 crease it introduced directly on the dorsum).
+      "lerp"  -- one Gaussian at a point interpolated between two landmarks,
+                 which is how supratip_break finds the supratip depression
+                 without a landmark sitting on it.
+    """
+    mode: str
+    frontal: Tuple[AnchorToken, ...]
+    profile: Tuple[AnchorToken, ...]
+    blend: float = 0.0
+
+    def indices(self, view_type: str) -> Tuple[int, ...]:
+        tokens = self.frontal if view_type == "frontal" else self.profile
+        return tuple(_resolve_anchor_token(token) for token in tokens)
+
+
+@dataclass(frozen=True)
+class MeshAnchor:
+    """
+    The 3D counterpart of AnchorSpec. The dense-mesh path indexes vertices via
+    `keypoint_vertex_indices`, so an anchor there is a kp68 token plus, for
+    supratip_break, the same blend the 2D path uses -- stated once so the two
+    pipelines cannot drift apart on WHERE a parameter acts, the way they once
+    drifted apart on which way was forward (audit B1).
+    """
+    token: AnchorToken
+    blend_with: Optional[AnchorToken] = None
+    blend: float = 0.0
+    lateral_axis: Optional[str] = None   # frame key, e.g. "subject_left"
+
+
+@dataclass(frozen=True)
+class ParamSpec:
+    """
+    One slider, authored once.
+
+    kinematics is (x, y, z) with z stated in ANTERIOR terms, per CLAUDE.md I4.
+    It is NOT a second copy of KINEMATIC_MAP -- KINEMATIC_MAP remains the
+    origin and _self_test_region_registry_consistency asserts these agree, so
+    a future edit to one that misses the other fails at import instead of
+    shipping a mirrored face.
+    """
+    name: str
+    kinematics: Tuple[float, float, float]
+    sigma_ratio: float
+    mechanism: str            # "gaussian" | "bilateral" | "contour_normal"
+                              #            | "photometric" | "derived"
+    additive_only: bool       # CLAUDE.md I9
+    single_view: Optional[str]
+    ui_label_fa: str
+    ui_label_en: str
+    ui_hint: str
+    max_ratio_override: Optional[float] = None
+
+    # --- fields beyond the command's sketch -----------------------------------
+    # D1 says to add what reproducing today's behaviour needs. These are those
+    # fields; each exists because one of the eleven blocks does something the
+    # other ten do not.
+    anchor: Optional[AnchorSpec] = None
+    frontal_pair: Optional[Tuple[int, int]] = None   # bilateral pinch pair
+    views: Tuple[str, ...] = ("frontal", "profile")  # views this param acts in
+                                                      # AT ALL -- distinct from
+                                                      # single_view, which is an
+                                                      # anatomical statement for
+                                                      # the coverage report
+    skip_when_projection_zero: bool = False   # radix_depth records no coverage
+                                              # when its projection is (0, 0)
+    protected_field: bool = False             # accumulates into the separate
+                                              # hump buffer the fold guard
+                                              # spends last
+    slider_unit: str = "pct_scale_anchor"     # hump_reduction is "pct_of_measured"
+    abs_value: bool = False                   # hump_reduction ignores sign
+    mesh_anchor: Optional[MeshAnchor] = None
+
+    def max_slider(self) -> float:
+        """UI range, derived from this parameter's own sigma (CLAUDE.md I3)."""
+        if self.max_ratio_override is not None:
+            return float(self.max_ratio_override)
+        return max_fold_free_slider_pct(self.name)
+
+
+@dataclass(frozen=True)
+class LockSpec:
+    """
+    A hard exclusion zone. Locks are UNCONDITIONAL ZEROS, unlike the ROI, which
+    is a soft feather -- `final = roi * PROD(locks)`.
+
+    `builder` names an entry in _LOCK_BUILDERS rather than holding a callable,
+    so the registry stays a plain declarative table that can be printed,
+    diffed and compared in a test.
+
+    `mandatory` marks the universal locks of D2: structures no aesthetic
+    parameter may legitimately move. See UNIVERSAL_LOCKS for the list and for
+    the one documented exemption the nose region needs.
+    """
+    key: str
+    builder: str
+    views: Tuple[str, ...] = ("frontal", "profile")
+    mandatory: bool = False
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class RegionSpec:
+    key: str
+    params: Tuple[ParamSpec, ...]
+    inpaint_prompt: str
+    locks: Tuple[LockSpec, ...] = ()
+    roi: Optional[str] = None            # _ROI_BUILDERS key; None == unbounded
+    mesh_anchors: Dict[str, MeshAnchor] = _dataclass_field(default_factory=dict)
+    volume_mm3_per_unit: Optional[float] = None
+    exempt_universal_locks: Tuple[str, ...] = ()
+    # Per-lock, because "the nose owns the nostril" and "the nose has always
+    # bled onto the hairline" are completely different arguments and collapsing
+    # them into one string would hide the second behind the first.
+    exemption_rationale: Dict[str, str] = _dataclass_field(default_factory=dict)
+
+    def param(self, name: str) -> ParamSpec:
+        for spec in self.params:
+            if spec.name == name:
+                return spec
+        raise KeyError(f"{name!r} is not a parameter of region {self.key!r}")
+
+    def param_names(self) -> Tuple[str, ...]:
+        return tuple(spec.name for spec in self.params)
+
+
+# ==============================================================================
+# D2: GENERALIZED ISOLATION -- resolve_region_mask
+# ==============================================================================
+# `_resolve_isolation_boundaries*` answered one question: "how do I stop a nose
+# edit reaching the lips and the cheeks?" For a filler simulator the lips and
+# the cheeks ARE the target, so the question becomes "what does THIS region
+# own, and what may it never touch?" -- and that has to be per-region data,
+# not a hardcoded branch.
+#
+# Three properties are carried over from the code this replaces, because each
+# was earned:
+#   * the primitive is still _smoothstep_lock_mask. Its compact support (an
+#     EXACT 0.0 at the boundary, not an asymptotic approach) is the whole
+#     reason the current locks are provably safe; a sigmoid would leak.
+#   * feather width is DERIVED, never chosen -- see _assert_feather_headroom.
+#   * overlapping ROIs compose with _smooth_max_stack, never np.maximum. That
+#     function exists because np.max left a measurable curvature spike along
+#     the crease where two falloffs met (~140x background), which is exactly
+#     the seam a cheek ROI and a tear-trough ROI would show.
+# ==============================================================================
+
+@dataclass
+class LockContext:
+    """Everything a lock or ROI builder is allowed to look at. Passing one
+    object keeps builders' signatures uniform so the registry can dispatch on
+    a name; it is the same "one context, filled once" shape the `boundaries`
+    dict already had inside apply_rhinoplasty."""
+    landmarks: Sequence[Tuple[float, float]]
+    scale_anchor: float
+    view_type: str
+    x_grid: np.ndarray
+    y_grid: np.ndarray
+    boundaries: Dict[str, Any]
+
+
+def _nearest_odd(value: float, minimum: int = 3) -> int:
+    """
+    Rounds to the nearest odd integer >= minimum. cv2.getStructuringElement
+    and cv2.GaussianBlur both require odd kernel dimensions -- an even size
+    either raises or silently misbehaves depending on the call -- and a
+    kernel that rounds down to 0 or 1px would silently become a no-op on an
+    unusually small or distant face, hence the floor.
+    """
+    n = int(round(value))
+    if n % 2 == 0:
+        n += 1
+    minimum = minimum if minimum % 2 == 1 else minimum + 1
+    return max(n, minimum)
+
+
+def _polygon_lock_mask(
+    context: LockContext,
+    indices: Sequence[int],
+    feather_px: float,
+    grow_px: float = 0.0,
+) -> np.ndarray:
+    """
+    A soft-edged polygon HOLE: exactly 0.0 inside the polygon (optionally
+    grown by `grow_px`), easing to 1.0 over `feather_px` outside it.
+
+    Built as a distance transform of the filled polygon and then run through
+    _smoothstep, so it inherits the same compact support as the half-space
+    locks -- 0.0 inside is exact, 1.0 outside is exact, and the derivative is
+    zero at both ends so the ease itself cannot seam.
+    """
+    height, width = context.y_grid.shape
+    polygon = np.asarray(
+        [context.landmarks[i] for i in indices], dtype=np.float64
+    )
+    if polygon.shape[0] < 3:
+        return np.ones((height, width), dtype=np.float32)
+
+    hull = cv2.convexHull(polygon.astype(np.float32).reshape(-1, 1, 2))
+    filled = np.zeros((height, width), dtype=np.uint8)
+    cv2.fillConvexPoly(filled, hull.astype(np.int32), 255)
+    if grow_px > 0.0:
+        radius = _nearest_odd(grow_px, minimum=1)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (radius, radius))
+        filled = cv2.dilate(filled, kernel, iterations=1)
+
+    # Distance OUT of the locked area. cv2.distanceTransform measures distance
+    # to the nearest zero, so invert first.
+    outside = cv2.distanceTransform((filled == 0).astype(np.uint8),
+                                    cv2.DIST_L2, 5)
+    band = max(float(feather_px), 1.0)
+    return _smoothstep(outside / band).astype(np.float32)
+
+
+# --- Universal locks ----------------------------------------------------------
+# The structures that instantly betray a fake render. No aesthetic parameter
+# legitimately moves an iris or a tooth, so these are locked in every region.
+#
+# ONE DOCUMENTED EXEMPTION, and it is a real design conflict rather than a
+# convenience: the nose region's alar_width parameter narrows the nostril base,
+# and the nostril aperture sits inside the tissue it moves. Locking the nostril
+# to exactly zero WHILE pulling the ala inward across it is not a safety
+# measure, it is a tear -- the mask edge would be steeper than the field it
+# gates, which is precisely the failure LATERAL_MIN_TRANSITION_RATIO_GM's floor
+# exists to prevent. The nostril lock exists so that LIP and CHEEK filler
+# cannot deform the nostril; the region that anatomically owns the nostril is
+# the one region it must not apply to. Recorded on the RegionSpec as an
+# explicit exemption with a rationale, never as a silent skip.
+UNIVERSAL_LOCK_FEATHER_RATIO: float = 0.030   # x scale_anchor
+UNIVERSAL_LOCK_GROW_RATIO: float = 0.004      # x scale_anchor, so the lock
+                                               # covers the structure rather
+                                               # than only its landmark ring
+
+UNIVERSAL_LOCKS: Tuple[LockSpec, ...] = (
+    LockSpec("eye_aperture_right", "universal_eye_right", ("frontal",), True,
+             "FACESMESH_RIGHT_EYE loop; covers the iris and sclera with it"),
+    LockSpec("eye_aperture_left", "universal_eye_left", ("frontal",), True,
+             "FACEMESH_LEFT_EYE loop"),
+    LockSpec("mouth_aperture", "universal_mouth_aperture", ("frontal",), True,
+             "inner vermilion loop -- the aperture and the teeth behind it"),
+    LockSpec("nostrils", "universal_nostrils", ("frontal",), True,
+             "nostril openings; see the nose region's documented exemption"),
+    LockSpec("hairline", "universal_hairline", ("frontal",), True,
+             "superior face-oval arc"),
+)
+
+
+def _lock_eye_right(context: LockContext) -> np.ndarray:
+    return _polygon_lock_mask(
+        context, MEDIAPIPE_EYE_RIGHT_LOOP,
+        UNIVERSAL_LOCK_FEATHER_RATIO * context.scale_anchor,
+        UNIVERSAL_LOCK_GROW_RATIO * context.scale_anchor,
+    )
+
+
+def _lock_eye_left(context: LockContext) -> np.ndarray:
+    return _polygon_lock_mask(
+        context, MEDIAPIPE_EYE_LEFT_LOOP,
+        UNIVERSAL_LOCK_FEATHER_RATIO * context.scale_anchor,
+        UNIVERSAL_LOCK_GROW_RATIO * context.scale_anchor,
+    )
+
+
+def _lock_mouth_aperture(context: LockContext) -> np.ndarray:
+    return _polygon_lock_mask(
+        context, MEDIAPIPE_VERMILION_INNER_LOOP,
+        UNIVERSAL_LOCK_FEATHER_RATIO * context.scale_anchor,
+        UNIVERSAL_LOCK_GROW_RATIO * context.scale_anchor,
+    )
+
+
+def _lock_nostrils(context: LockContext) -> np.ndarray:
+    """Both nostril openings, as one lock. There is no MediaPipe contour for
+    the nostril aperture (landmark_atlas.py records the alar-base points as
+    interior points belonging to no named FACEMESH_* set), so this is DERIVED
+    from the alar base and columella base rather than asserted from an index:
+    a small disc inside each ala, on the line toward the columella."""
+    ala_a = np.asarray(context.landmarks[ALAR_WIDTH_LANDMARKS[0]], dtype=np.float64)
+    ala_b = np.asarray(context.landmarks[ALAR_WIDTH_LANDMARKS[1]], dtype=np.float64)
+    columella = np.asarray(
+        context.landmarks[FRONTAL_COLUMELLA_BASE_IDX], dtype=np.float64
+    )
+    radius = 0.030 * context.scale_anchor
+    height, width = context.y_grid.shape
+    filled = np.zeros((height, width), dtype=np.uint8)
+    for ala in (ala_a, ala_b):
+        centre = ala + 0.42 * (columella - ala)
+        cv2.circle(filled, (int(round(centre[0])), int(round(centre[1]))),
+                   int(round(radius)), 255, -1)
+    outside = cv2.distanceTransform((filled == 0).astype(np.uint8), cv2.DIST_L2, 5)
+    band = max(UNIVERSAL_LOCK_FEATHER_RATIO * context.scale_anchor, 1.0)
+    return _smoothstep(outside / band).astype(np.float32)
+
+
+def _lock_hairline(context: LockContext) -> np.ndarray:
+    """Everything superior to the top of the face oval. A half-space lock, so
+    it reuses _smoothstep_lock_mask directly instead of a polygon."""
+    oval_y = [float(context.landmarks[i][1]) for i in MEDIAPIPE_FACE_OVAL_LOOP]
+    top_y = min(oval_y)
+    band = max(UNIVERSAL_LOCK_FEATHER_RATIO * context.scale_anchor * 2.0, 1.0)
+    return _smoothstep_lock_mask(
+        context.y_grid, top_y + band, band, lock_when_greater=False
+    )
+
+
+# --- Nose region locks: today's three, unchanged ------------------------------
+# These read the SAME `boundaries` dict apply_facial_edit already resolves once
+# per call (the BUG 1 fix: one boundary computation per call, so the mask and
+# the displacement direction cannot disagree). They are wrapped as builders so
+# the nose's locks are declared in the registry like every other region's, but
+# the arithmetic inside is byte-for-byte what shipped.
+
+def _lock_nose_lip(context: LockContext) -> np.ndarray:
+    return _smoothstep_lock_mask(
+        context.y_grid,
+        context.boundaries["lip_lock_boundary_y"],
+        context.boundaries["lip_transition_band"],
+        lock_when_greater=True,
+    )
+
+
+def _lock_nose_cheek_left(context: LockContext) -> np.ndarray:
+    return _smoothstep_lock_mask(
+        context.x_grid,
+        context.boundaries["left_lock_boundary_x"],
+        context.boundaries["left_transition_band"],
+        lock_when_greater=False,
+    )
+
+
+def _lock_nose_cheek_right(context: LockContext) -> np.ndarray:
+    return _smoothstep_lock_mask(
+        context.x_grid,
+        context.boundaries["right_lock_boundary_x"],
+        context.boundaries["right_transition_band"],
+        lock_when_greater=True,
+    )
+
+
+def _lock_nose_profile_horizontal(context: LockContext) -> np.ndarray:
+    return _smoothstep_lock_mask(
+        context.x_grid,
+        context.boundaries["horizontal_lock_boundary_x"],
+        context.boundaries["horizontal_transition_band"],
+        lock_when_greater=context.boundaries["lock_when_greater"],
+    )
+
+
+_LOCK_BUILDERS: Dict[str, Callable[[LockContext], np.ndarray]] = {
+    "universal_eye_right": _lock_eye_right,
+    "universal_eye_left": _lock_eye_left,
+    "universal_mouth_aperture": _lock_mouth_aperture,
+    "universal_nostrils": _lock_nostrils,
+    "universal_hairline": _lock_hairline,
+    "nose_lip": _lock_nose_lip,
+    "nose_cheek_left": _lock_nose_cheek_left,
+    "nose_cheek_right": _lock_nose_cheek_right,
+    "nose_profile_horizontal": _lock_nose_profile_horizontal,
+}
+
+_ROI_BUILDERS: Dict[str, Callable[[LockContext], np.ndarray]] = {}
+
+
+def resolve_region_mask(
+    region: "RegionSpec",
+    landmarks: Sequence[Tuple[float, float]],
+    scale_anchor: float,
+    view_type: str,
+    x_grid: np.ndarray,
+    y_grid: np.ndarray,
+    boundaries: Optional[Dict[str, Any]] = None,
+    diagnostics: Optional[Dict[str, Any]] = None,
+) -> np.ndarray:
+    """
+    The generalization of _resolve_isolation_boundaries: one region's soft ROI
+    times all of its hard locks.
+
+        final = roi * PROD(region locks) * PROD(applicable universal locks)
+
+    Returns float32 in [0, 1], the same HW as the coordinate grids.
+
+    `x_grid`/`y_grid` are parameters rather than being rebuilt here (the
+    command's sketch omits them) because apply_facial_edit already has them and
+    a second np.meshgrid per region per render is pure waste at 4K.
+
+    ROI IS SOFT, LOCKS ARE HARD. `roi=None` -- which is what the nose region
+    declares -- means "unbounded, gated by locks alone", i.e. exactly today's
+    design: the nose has never had a positive ROI polygon, only exclusions.
+    That is also what makes the bit-identical regression possible; a filler
+    region declares a real feathered polygon instead.
+
+    MULTIPLICATION ORDER IS LOAD-BEARING. Locks are applied in registry order,
+    and the nose's order is the order the three masks were multiplied in the
+    code this replaces (lip, then left cheek, then right cheek). Float
+    multiplication is not associative.
+    """
+    height, width = y_grid.shape
+    context = LockContext(
+        landmarks=landmarks, scale_anchor=scale_anchor, view_type=view_type,
+        x_grid=x_grid, y_grid=y_grid, boundaries=boundaries or {},
+    )
+
+    if region.roi is None:
+        mask = np.ones((height, width), dtype=np.float32)
+    else:
+        mask = _ROI_BUILDERS[region.roi](context).astype(np.float32)
+
+    applied: List[str] = []
+    for lock in tuple(region.locks) + UNIVERSAL_LOCKS:
+        if view_type not in lock.views:
+            continue
+        if lock.mandatory and lock.key in region.exempt_universal_locks:
+            continue
+        mask = mask * _LOCK_BUILDERS[lock.builder](context)
+        applied.append(lock.key)
+
+    if diagnostics is not None:
+        diagnostics.setdefault("region_masks", {})[region.key] = {
+            "locks_applied": applied,
+            "exempt": list(region.exempt_universal_locks),
+            "min": float(mask.min()),
+            "max": float(mask.max()),
+            "open_fraction": float(np.count_nonzero(mask > 0.0) / mask.size),
+        }
+    return mask
+
+
+def compose_region_masks(masks: Sequence[np.ndarray]) -> np.ndarray:
+    """
+    Combine several regions' ROI masks into one.
+
+    _smooth_max_stack, never np.maximum and never a sum. np.maximum leaves a
+    slope discontinuity along the crease where two masks are equal -- measured
+    at ~140x background curvature on the dorsum stack, which is why
+    _smooth_max_stack exists at all -- and a cheek ROI meeting a tear-trough
+    ROI is that same crease, sitting on flat skin where it is far more visible.
+    A sum would exceed 1.0 in the overlap and double the displacement there.
+    """
+    if not masks:
+        raise ValueError("compose_region_masks needs at least one mask")
+    if len(masks) == 1:
+        return masks[0].astype(np.float32)
+    stacked = np.stack([m.astype(np.float64) for m in masks], axis=0)
+    return np.clip(_smooth_max_stack(stacked), 0.0, 1.0).astype(np.float32)
+
+
+def _assert_feather_headroom(
+    band_px: float,
+    max_displacement_px: float,
+    label: str,
+    headroom: float = DORSAL_GRADIENT_HEADROOM,
+) -> None:
+    """
+    D2: "feather width is derived, not chosen."
+
+    A smoothstep of width `band` has max slope 1.5/band, so gating a field of
+    amplitude E with it contributes at most 1.5*E/band to the displacement
+    gradient. Requiring band >= headroom * E keeps that below 1.5/2.4 = 0.625,
+    i.e. det(J) >= 0.375 > 0 in the gated direction -- the same arithmetic
+    DORSAL_GRADIENT_HEADROOM already documents for the dorsal cut.
+
+    Raises rather than clamping. The LATERAL_SAFETY_FRACTION comment records
+    what silently squeezing this band produced: visible tearing right at the
+    transition on narrow-eyed or wide-nosed faces. A geometry that cannot
+    afford the band is a face this region cannot safely edit, and saying so is
+    the correct outcome.
+    """
+    required = headroom * max(max_displacement_px, 0.0)
+    if band_px + 1e-9 < required:
+        raise ValueError(
+            f"Feather band for {label} is {band_px:.2f}px but needs "
+            f">= {required:.2f}px ({headroom}x the {max_displacement_px:.2f}px "
+            "peak displacement it gates). A mask edge steeper than the field it "
+            "gates is a tear generator -- see LATERAL_MIN_TRANSITION_RATIO_GM. "
+            "Reduce the region's cap or reject this face for this region."
+        )
+
+
+# ==============================================================================
+# THE REGISTRY ITSELF -- nose only, reproducing today's eleven sliders
+# ==============================================================================
+# The FLUX prompt lives on the RegionSpec (D5), which means the string has to
+# be defined at or above the registry rather than down in the Phase 3 config
+# block where it used to sit. Phase 3 now DERIVES INPAINT_PROMPTS from the
+# registry instead of holding its own copy, so a region added later cannot be
+# given a warp and then quietly inherit the nose's prompt.
+#
+# Verbatim, including the FIX (v3) reasoning that produced it: the prompt said
+# nothing about the dorsal line, so diffusion was free to re-impose the
+# population-typical nose it has seen most -- one WITH a hump -- straight back
+# onto geometry the warp had just corrected.
+INPAINT_PROMPT_NOSE: str = (
+    "professional macro photo of a natural human nose, perfectly straight "
+    "smooth nasal dorsum, no dorsal hump, no bump on the bridge, clean "
+    "unbroken straight bridge line from root to tip, correct anatomy, "
+    "well-defined dark nostril openings, soft specular highlight on the nasal "
+    "tip and dorsum showing natural 3D volume, ultra-detailed raw photo, "
+    "micro-details, prominent skin pores, natural skin texture, unretouched, "
+    "subtle skin imperfections, seamless blending, realistic 8k"
+)
+
+# The shared tail every composed prompt ends with. Split out so that a
+# multi-region render states each region's intent once and the texture-fidelity
+# demand once, instead of repeating "prominent skin pores" per region and
+# spending the token budget on emphasis nobody asked for.
+INPAINT_TEXTURE_TAIL: str = (
+    "ultra-detailed raw photo, micro-details, prominent skin pores, natural "
+    "skin texture, unretouched, subtle skin imperfections, seamless blending, "
+    "realistic 8k"
+)
+
+# Labels and hints are the strings already shipping in _build_ui, moved here
+# rather than retyped, so the UI keeps saying exactly what it says today and
+# there is only one place to change it. kinematics duplicates KINEMATIC_MAP on
+# purpose and _self_test_region_registry_consistency asserts they match -- the
+# registry is the authoring surface, KINEMATIC_MAP stays the origin the 2D/3D
+# depth-agreement check reads (CLAUDE.md I6/I11).
+# ==============================================================================
+
+NOSE_REGION = RegionSpec(
+    key="nose",
+    # ROI is None -- unbounded, gated by locks alone. That IS today's design:
+    # the nose has never had a positive ROI polygon, only exclusions. A filler
+    # region declares a real feathered polygon here instead.
+    roi=None,
+    locks=(
+        # Order matches the multiplication order in the code this replaces:
+        # lip, then left cheek, then right cheek (frontal); lip, then the
+        # single horizontal lock (profile). Float multiplication is not
+        # associative, so this order is part of the behaviour.
+        LockSpec("nose_lip", "nose_lip", ("frontal", "profile"), False,
+                 "everything below the philtrum base -- for a LIP region this "
+                 "same anatomy is the ROI, which is the whole point of D2"),
+        LockSpec("nose_cheek_left", "nose_cheek_left", ("frontal",), False, ""),
+        LockSpec("nose_cheek_right", "nose_cheek_right", ("frontal",), False, ""),
+        LockSpec("nose_profile_horizontal", "nose_profile_horizontal",
+                 ("profile",), False,
+                 "a lateral photo has one cheek and no second eye corner, so "
+                 "the box collapses to one horizontal lock at the glabella"),
+    ),
+    # ==========================================================================
+    # UNIVERSAL-LOCK EXEMPTIONS -- a real design conflict, reported not hidden
+    # ==========================================================================
+    # /01-core-refactor D2 asks for these locks "in every region, no override".
+    # They cannot be applied to the nose, and the reason is measurable rather
+    # than a matter of taste. _self_test_universal_lock_exemptions() reports
+    # these numbers on every full run; on the synthetic frontal fixture
+    # (scale_anchor 280px), the displacement the SHIPPED nose pipeline puts
+    # inside each lock's hard-zero core is:
+    #
+    #     lock              dorsum_height=2.5   all sliders at max
+    #     eye apertures            4.6 px            16.5 px
+    #     hairline                 6.1 px            20.6 px
+    #     nostrils                 0.5 px            33.0 px
+    #     mouth aperture           0.0 px             0.0 px
+    #
+    # So applying them is not a no-op; it changes the nose render. Two rules
+    # forbid that: CLAUDE.md §4 ("the nose parameters keep their current names
+    # and behaviour exactly") and this command's own prime acceptance criterion
+    # (a bit-identical nose). CLAUDE.md §0 says that when a command and the
+    # constitution conflict, the constitution wins and the conflict must be
+    # stated out loud -- this block is that statement.
+    #
+    # Note the mouth aperture is NOT exempted. It reads exactly 0.0 for every
+    # case, and structurally so rather than by luck: the nose's own lip lock
+    # already forces the mask to exactly 0.0 at and below landmark 164, and the
+    # inner vermilion loop lies below 164 on any face. Applying a lock that is
+    # provably redundant costs nothing and keeps the mandate as wide as the
+    # evidence allows. The exemption list is the minimum the measurements
+    # require, not a blanket opt-out.
+    #
+    # OPEN ISSUE, NOT FIXED HERE: the eye and hairline numbers say the shipped
+    # nose pipeline moves pixels over the eye aperture and into the hairline at
+    # ordinary slider values, because its isolation box has never had a
+    # superior bound and its lateral locks do not cover the orbit. That looks
+    # like a genuine defect, but correcting it IS a change to nose behaviour,
+    # which this command forbids. Flagged for the follow-up that is allowed to
+    # change nose output; see the report accompanying this commit.
+    # ==========================================================================
+    exempt_universal_locks=("eye_aperture_right", "eye_aperture_left",
+                            "nostrils", "hairline"),
+    exemption_rationale={
+        "nostrils":
+            "ANATOMICAL. alar_width narrows the nostril base and the nostril "
+            "aperture sits inside the tissue it moves; locking a structure "
+            "inside the tissue a parameter legitimately moves is a tear, not a "
+            "safeguard -- the mask edge would be steeper than the field it "
+            "gates, exactly what LATERAL_MIN_TRANSITION_RATIO_GM's floor "
+            "exists to prevent. This lock protects the nostril from LIP and "
+            "CHEEK filler; the region that owns the nostril is the one region "
+            "it must not apply to.",
+        "eye_aperture_right":
+            "GRANDFATHERED, AND FLAGGED. Measured 4.6px of shipped "
+            "displacement at the lock core for dorsum_height=2.5 alone. "
+            "Applying the lock changes nose output, which CLAUDE.md §4 "
+            "forbids. Not a defence of the behaviour -- see the OPEN ISSUE "
+            "note above.",
+        "eye_aperture_left":
+            "GRANDFATHERED, AND FLAGGED. Mirror of eye_aperture_right; "
+            "measured 4.7px under the same conditions.",
+        "hairline":
+            "GRANDFATHERED, AND FLAGGED. Measured 6.1px at the lock core for "
+            "dorsum_height=2.5. The nose isolation box has no superior bound "
+            "at all, so every bridge parameter reaches the forehead; adding "
+            "one now would change nose output.",
+    },
+    inpaint_prompt=INPAINT_PROMPT_NOSE,
+    volume_mm3_per_unit=None,   # the nose sliders are reshaping, not filler;
+                                # a millilitre figure would be a fiction here.
+    mesh_anchors={
+        "tip_rotation": MeshAnchor("nose_tip"),
+        "tip_projection": MeshAnchor("nose_tip"),
+        "dorsum_height": MeshAnchor(("dorsum_bridge", 1)),
+        "radix_depth": MeshAnchor("radix"),
+        "columella_lift": MeshAnchor("columella_base"),
+        "supratip_break": MeshAnchor(("dorsum_bridge", -1),
+                                     blend_with="nose_tip",
+                                     blend=SUPRATIP_BREAK_BLEND_T),
+        "dorsum_width": MeshAnchor(("dorsum_bridge", 1)),
+        "alar_width": MeshAnchor("alar_base"),
+        "tip_width": MeshAnchor("nose_tip"),
+        "asymmetry_correction": MeshAnchor(("dorsum_bridge", 1),
+                                           lateral_axis="subject_left"),
+    },
+    params=(
+        ParamSpec(
+            name="tip_rotation",
+            kinematics=(0.0, +1.0, -0.35),
+            sigma_ratio=SIGMA_WIDENING["tip_rotation"],
+            mechanism="gaussian", additive_only=False, single_view=None,
+            anchor=AnchorSpec("point", (NOSE_TIP_IDX,), ("nose_tip",)),
+            ui_label_fa="چرخش نوک بینی",
+            ui_label_en="Tip Rotation  (both views)",
+            ui_hint="+ rotates the tip upward   ·   − rotates it downward",
+        ),
+        ParamSpec(
+            name="dorsum_height",
+            kinematics=(0.0, +1.0, +0.15),
+            sigma_ratio=SIGMA_WIDENING["dorsum_height"],
+            mechanism="gaussian", additive_only=False, single_view=None,
+            anchor=AnchorSpec(
+                "stack", tuple(DORSUM_HEIGHT_LANDMARKS),
+                (("dorsum_bridge", 0), ("dorsum_bridge", 1), ("dorsum_bridge", 2)),
+            ),
+            ui_label_fa="ارتفاع پل بینی",
+            ui_label_en="Dorsum Height  (both views)",
+            ui_hint="+ raises/lifts the bridge   ·   − lowers it. "
+                    "To remove a hump use Dorsum Hump Reduction instead — "
+                    "this slider moves the whole bridge, it does not flatten a hump.",
+        ),
+        ParamSpec(
+            name="radix_depth",
+            kinematics=(0.0, 0.0, +1.0),
+            sigma_ratio=SIGMA_WIDENING["radix_depth"],
+            mechanism="gaussian", additive_only=False, single_view="profile",
+            anchor=AnchorSpec("point", (FRONTAL_GLABELLA_IDX,), ("radix",)),
+            # The only parameter whose projection can be exactly (0, 0) in a
+            # view it is still dispatched into. It records NO coverage entry
+            # there, which is what lets describe_parameter_coverage tell
+            # "anatomically invisible" apart from "silently broken" (I7).
+            skip_when_projection_zero=True,
+            ui_label_fa="عمق ریشه بینی",
+            ui_label_en="Radix Depth  (PROFILE ONLY)",
+            ui_hint="+ builds the nasal root FORWARD (augmentation)  ·  "
+                    "− deepens it. Sits on the sagittal midline, so a frontal "
+                    "camera looks straight down this axis and the frontal render "
+                    "correctly will not change.",
+        ),
+        ParamSpec(
+            name="dorsum_width",
+            kinematics=(+1.0, 0.0, +BILATERAL_PROFILE_CORRELATE),
+            sigma_ratio=SIGMA_WIDENING["dorsum_width"],
+            mechanism="bilateral", additive_only=False, single_view=None,
+            frontal_pair=DORSUM_WIDTH_LANDMARKS,
+            anchor=AnchorSpec("point", DORSUM_WIDTH_LANDMARKS,
+                              (("dorsum_bridge", 1),)),
+            ui_label_fa="پهنای پل بینی",
+            ui_label_en="Dorsum Width  (both views)",
+            ui_hint="+ narrows the bony bridge   ·   − widens it. "
+                    "Strong in frontal, subtler in profile.",
+        ),
+        ParamSpec(
+            name="alar_width",
+            kinematics=(+1.0, 0.0, +BILATERAL_PROFILE_CORRELATE),
+            sigma_ratio=SIGMA_WIDENING["alar_width"],
+            mechanism="bilateral", additive_only=False, single_view=None,
+            frontal_pair=ALAR_WIDTH_LANDMARKS,
+            anchor=AnchorSpec("point", ALAR_WIDTH_LANDMARKS, ("alar_base",)),
+            ui_label_fa="پهنای پایه پره بینی",
+            ui_label_en="Alar Base Width  (both views)",
+            ui_hint="+ narrows the nostril base   ·   − widens it. "
+                    "Strong in frontal, subtler in profile.",
+        ),
+        ParamSpec(
+            name="tip_projection",
+            kinematics=(+0.15, +0.15, +1.0),
+            sigma_ratio=SIGMA_WIDENING["tip_projection"],
+            mechanism="gaussian", additive_only=False, single_view=None,
+            anchor=AnchorSpec("point", (NOSE_TIP_IDX,), ("nose_tip",)),
+            ui_label_fa="برجستگی نوک بینی",
+            ui_label_en="Tip Projection  (both views)",
+            ui_hint="+ projects the tip FORWARD  ·  − de-projects it "
+                    "(Goode-ratio style). Mostly a profile effect, with a small "
+                    "frontal foreshortening correlate.",
+        ),
+        ParamSpec(
+            name="hump_reduction",
+            kinematics=(0.0, -0.20, -1.0),
+            sigma_ratio=SIGMA_WIDENING.get("hump_reduction", 0.0),
+            # SILHOUETTE-DRIVEN, NOT KINEMATIC. This is the exception
+            # CLAUDE.md I6 names explicitly: hump_reduction bypasses
+            # _kinematic_strength entirely and is applied along traced-
+            # silhouette normals by build_dorsal_reduction_field (2D) /
+            # build_dorsal_reduction_field_3d (3D). Its `kinematics` above
+            # reach no code path -- they are retained only so enumeration-based
+            # checks still see all eleven sliders (audit note B5). Tune the
+            # DORSAL_* constants instead. Any future silhouette-driven
+            # parameter (e.g. hump_camouflage) follows this pattern and must
+            # carry this same comment.
+            mechanism="contour_normal", additive_only=False,
+            single_view=None,
+            protected_field=True,
+            slider_unit="pct_of_measured",
+            abs_value=True,
+            max_ratio_override=100.0,
+            ui_label_fa="کاهش قوز بینی",
+            ui_label_en="Dorsum Hump Reduction  (% of measured hump)",
+            ui_hint="۱۰۰ = حذف کامل قوز و صاف شدن کامل خط بینی (نیم‌رخ)  ·  "
+                    "100 = full takedown onto a straight dorsal line. "
+                    "Measured from the traced silhouette, so 100 is safe.",
+        ),
+        ParamSpec(
+            name="tip_width",
+            kinematics=(+1.0, 0.0, +BILATERAL_PROFILE_CORRELATE),
+            sigma_ratio=SIGMA_WIDENING["tip_width"],
+            mechanism="bilateral", additive_only=False, single_view=None,
+            frontal_pair=TIP_WIDTH_LANDMARKS,
+            anchor=AnchorSpec("point", TIP_WIDTH_LANDMARKS, ("nose_tip",)),
+            ui_label_fa="پهنای نوک بینی",
+            ui_label_en="Tip Width (Bulbous Tip)  (both views)",
+            ui_hint="+ جمع کردن نوک بینی‌های گوشتی و پهن  ·  "
+                    "+ narrows a bulbous tip. Strong in frontal, subtler in profile.",
+        ),
+        ParamSpec(
+            name="columella_lift",
+            kinematics=(0.0, +1.0, -0.10),
+            sigma_ratio=SIGMA_WIDENING["columella_lift"],
+            mechanism="gaussian", additive_only=False, single_view=None,
+            anchor=AnchorSpec("point", (FRONTAL_COLUMELLA_BASE_IDX,),
+                              ("columella_base",)),
+            ui_label_fa="بالا کشیدن کلوملا",
+            ui_label_en="Columella Lift  (both views)",
+            ui_hint="+ رفع افتادگی و بالا کشیدن کلوملای زیر بینی  ·  "
+                    "+ lifts a hanging columella.",
+        ),
+        ParamSpec(
+            name="supratip_break",
+            kinematics=(0.0, +0.05, -1.0),
+            sigma_ratio=SIGMA_WIDENING["supratip_break"],
+            mechanism="gaussian", additive_only=False,
+            # DE FACTO PROFILE-ONLY IN 2D, and now SAID so. The 2D block this
+            # replaces is guarded `if supratip_break_pct and not is_frontal`,
+            # so it has never done anything in a frontal render -- but it was
+            # absent from SINGLE_VIEW_PARAMS, so the coverage report classified
+            # that silence as "NO EFFECT APPLIED <-- unexpected, investigate".
+            # That is the exact confusion I7 forbids: a deliberate design
+            # decision reported as a bug. Naming it here changes no pixel; it
+            # changes one line of diagnostic text from false to true.
+            single_view="profile",
+            views=("profile",),
+            anchor=AnchorSpec("lerp", (), (("dorsum_bridge", -1), "nose_tip"),
+                              blend=SUPRATIP_BREAK_BLEND_T),
+            ui_label_fa="شکست فوق نوک",
+            ui_label_en="Supratip Break  (PROFILE effect)",
+            ui_hint="ایجاد قوس ظریف بالای نوک بینی  ·  creates the small "
+                    "concavity just above the tip. Narrow by design, so its "
+                    "range is smaller than the other sliders.",
+        ),
+        ParamSpec(
+            name="asymmetry_correction",
+            kinematics=(+1.0, 0.0, 0.0),
+            sigma_ratio=SIGMA_WIDENING["asymmetry_correction"],
+            mechanism="gaussian", additive_only=False, single_view="frontal",
+            views=("frontal",),
+            anchor=AnchorSpec(
+                "stack", tuple(DORSUM_HEIGHT_LANDMARKS),
+                (("dorsum_bridge", 0), ("dorsum_bridge", 1), ("dorsum_bridge", 2)),
+            ),
+            ui_label_fa="اصلاح انحراف بینی",
+            ui_label_en="Asymmetry Correction  (FRONTAL ONLY)",
+            ui_hint="± اصلاح انحراف استخوان بینی به چپ یا راست  ·  corrects a "
+                    "left/right deviation. This is a pure sideways shift about the "
+                    "midline, which a true lateral camera looks straight down — the "
+                    "profile render correctly will not change.",
+        ),
+    ),
+)
+
+REGION_REGISTRY: Dict[str, RegionSpec] = {
+    "nose": NOSE_REGION,
+}
+
+
+def region_of_param(param: str) -> RegionSpec:
+    """Which region owns this slider. One lookup, so no downstream subsystem
+    has to keep its own param->region table."""
+    for region in REGION_REGISTRY.values():
+        if param in region.param_names():
+            return region
+    raise KeyError(f"{param!r} belongs to no region in REGION_REGISTRY")
+
+
+def all_param_specs() -> Tuple[ParamSpec, ...]:
+    """Every parameter of every region, in registry order. This is the
+    enumeration the self-tests iterate so they can never again fall out of
+    sync with the parameter set (CLAUDE.md I11)."""
+    return tuple(
+        spec for region in REGION_REGISTRY.values() for spec in region.params
+    )
+
+
+def active_regions(params: Dict[str, float]) -> Tuple[RegionSpec, ...]:
+    """Every region with at least one non-zero parameter, in registry order."""
+    return tuple(
+        region for region in REGION_REGISTRY.values()
+        if any(float(params.get(spec.name, 0.0)) for spec in region.params)
+    )
+
+
 # ------------------------------------------------------------------------------
 # MASTER WARP FUNCTION
 # ------------------------------------------------------------------------------
@@ -3084,91 +4060,287 @@ def _soft_clamp_field(field: np.ndarray, limit: float) -> np.ndarray:
     return limit * np.tanh(field / limit)
 
 
-def apply_rhinoplasty(
+def _accumulate_gaussian_param_2d(
+    spec: "ParamSpec",
+    total_dx: np.ndarray,
+    total_dy: np.ndarray,
+    landmarks: Sequence[Tuple[float, float]],
+    value: float,
+    scale_anchor: float,
+    view_type: str,
+    facing_sign: float,
+    x_grid: np.ndarray,
+    y_grid: np.ndarray,
+    coverage: Optional[Dict[str, Dict[str, float]]],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    ONE Gaussian-push parameter, in either view. This is the loop body that
+    replaced six near-identical hand-written blocks.
+
+    It is a faithful transcription, not a tidy-up: the order of operations
+    (kinematic split -> sigma -> weight -> gradient cap -> depth sign -> add ->
+    record) is the order those blocks used, because the accumulation is float
+    addition and float addition is not associative. `_accumulate_bilateral`'s
+    docstring makes the same point about why three copies of one behaviour is
+    how two views drift out of sync; this is that argument applied to the
+    remaining six.
+
+    The three anchor modes are the three shapes those blocks actually used:
+    a single landmark, a _smooth_max_stack over the bridge points, and one
+    interpolated point (supratip_break, which has no landmark sitting on the
+    supratip depression).
+    """
+    a_pct, b_pct = _kinematic_strength(spec.name, value, view_type)
+
+    # radix_depth is exactly (0, 0) in frontal -- correctly a no-op, and it
+    # must record NO coverage entry there so describe_parameter_coverage can
+    # tell "anatomically invisible in this view" apart from "silently broken"
+    # (CLAUDE.md I7).
+    if spec.skip_when_projection_zero and not (a_pct or b_pct):
+        return total_dx, total_dy
+
+    sigma = spec.sigma_ratio * scale_anchor
+    indices = spec.anchor.indices(view_type)
+
+    if spec.anchor.mode == "stack":
+        stacked = np.stack(
+            [_gaussian_falloff(x_grid, y_grid, landmarks[i], sigma) for i in indices],
+            axis=0,
+        )
+        # NOT np.max: see _smooth_max_stack's docstring for the measured
+        # crease/curvature spike that put directly on the dorsum.
+        weight = _smooth_max_stack(stacked)
+    elif spec.anchor.mode == "lerp":
+        anchor_point = _lerp_point(
+            landmarks[indices[0]], landmarks[indices[1]], spec.anchor.blend
+        )
+        weight = _gaussian_falloff(x_grid, y_grid, anchor_point, sigma)
+    else:
+        weight = _gaussian_falloff(x_grid, y_grid, landmarks[indices[0]], sigma)
+
+    a_px = _gradient_safe_amplitude((a_pct / 100.0) * scale_anchor, sigma, spec.name)
+    b_px = _gradient_safe_amplitude((b_pct / 100.0) * scale_anchor, sigma, spec.name)
+    if view_type != "frontal":
+        # "a" reads the z (depth) axis in profile. The negation inside
+        # _profile_depth_to_map_sign is what keeps this view agreeing with the
+        # 3D mesh -- see that function (audit fix B1). It is applied here and
+        # nowhere else, per CLAUDE.md I4.
+        a_px *= _profile_depth_to_map_sign(facing_sign)
+
+    total_dx = total_dx + a_px * weight
+    total_dy = total_dy + b_px * weight
+    _record_coverage(coverage, spec.name, a_px, b_px)
+    return total_dx, total_dy
+
+
+def _accumulate_region_2d(
+    region: "RegionSpec",
+    image: np.ndarray,
+    landmarks: Sequence[Tuple[float, float]],
+    params: Dict[str, float],
+    scale_anchor: float,
+    view_type: str,
+    facing_sign: float,
+    x_grid: np.ndarray,
+    y_grid: np.ndarray,
+    coverage: Dict[str, Dict[str, float]],
+    diagnostics: Optional[Dict[str, Any]],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Every parameter of ONE region, accumulated into that region's own
+    (dx, dy) -- plus the separate `protected` buffer for parameters that carry
+    their own fold-freedom proof.
+
+    Returns (dx, dy, protected_dx, protected_dy), all UNMASKED. The caller
+    gates them with resolve_region_mask and sums them into the single global
+    field, so there is still exactly one cv2.remap for the whole render no
+    matter how many regions are active (CLAUDE.md I1).
+    """
+    height, width = y_grid.shape
+    region_dx = np.zeros((height, width), dtype=np.float32)
+    region_dy = np.zeros((height, width), dtype=np.float32)
+    protected_dx = np.zeros((height, width), dtype=np.float32)
+    protected_dy = np.zeros((height, width), dtype=np.float32)
+
+    is_frontal = view_type == "frontal"
+
+    for spec in region.params:
+        raw = float(params.get(spec.name, 0.0))
+        value = abs(raw) if spec.abs_value else raw
+        if not value:
+            continue
+        if view_type not in spec.views:
+            # Declared as not acting in this view at all (supratip_break in
+            # frontal, asymmetry_correction in profile). Distinct from a
+            # parameter whose kinematic projection happens to be zero.
+            continue
+
+        if spec.mechanism == "gaussian":
+            region_dx, region_dy = _accumulate_gaussian_param_2d(
+                spec, region_dx, region_dy, landmarks, value, scale_anchor,
+                view_type, facing_sign, x_grid, y_grid, coverage,
+            )
+
+        elif spec.mechanism == "bilateral":
+            region_dx = _accumulate_bilateral(
+                region_dx, landmarks, spec.name, value, scale_anchor, view_type,
+                frontal_pair=spec.frontal_pair,
+                profile_anchor_idx=spec.anchor.indices("profile")[0],
+                facing_sign=facing_sign, x_grid=x_grid, y_grid=y_grid,
+                coverage=coverage,
+            )
+
+        elif spec.mechanism == "contour_normal":
+            # SILHOUETTE-DRIVEN, SO IT DOES NOT FIT THE LOOP -- and that is the
+            # documented exception, not an oversight. CLAUDE.md I6 names
+            # hump_reduction explicitly: it bypasses _kinematic_strength and is
+            # applied along traced-silhouette normals, measured from the
+            # patient's own pixels rather than dialled in face-height units. It
+            # keeps its special-cased call for the same reason KINEMATIC_MAP
+            # keeps its not-consumed entry (audit note B5). A future
+            # silhouette-driven parameter (hump_camouflage) follows this
+            # pattern and must carry this comment.
+            #
+            # SEMANTIC NOTE, unchanged: `hump_reduction` is PERCENT OF THE
+            # MEASURED HUMP TO REMOVE (0-100), not a percentage of
+            # scale_anchor, and its sign is ignored -- it only ever removes
+            # convexity. Use dorsum_height to ADD dorsal projection.
+            reduction_fraction = min(value / 100.0, 1.0)
+            if not is_frontal:
+                dorsal_diag: Dict[str, Any] = {}
+                anchors = region.mesh_anchors
+                protected_dx, protected_dy = build_dorsal_reduction_field(
+                    image_bgr=image,
+                    landmarks=landmarks,
+                    bridge_indices=list(
+                        region.param("dorsum_height").anchor.indices(view_type)
+                    ),
+                    radix_idx=region.param("radix_depth").anchor.indices(view_type)[0],
+                    tip_idx=region.param("tip_rotation").anchor.indices(view_type)[0],
+                    supratip_landmark_idx=_resolve_anchor_token(("dorsum_bridge", -1)),
+                    scale_anchor=scale_anchor,
+                    reduction=reduction_fraction,
+                    facing_sign=facing_sign,
+                    diagnostics=dorsal_diag,
+                )
+                _record_coverage(
+                    coverage, spec.name,
+                    float(dorsal_diag.get("max_cut_px", 0.0)), 0.0,
+                )
+                if diagnostics is not None:
+                    diagnostics["dorsal"] = dorsal_diag
+            elif HUMP_FRONTAL_NARROWING_RATIO > 0.0:
+                # Frontal correlate: taking a hump down opens the bony roof,
+                # which osteotomies close -- so the dorsal aesthetic lines read
+                # slightly narrower from the front. A real effect, and small;
+                # the profile view is where this parameter does its work.
+                pinch = region.param("dorsum_width")
+                sigma = pinch.sigma_ratio * scale_anchor
+                a_px = _gradient_safe_amplitude(
+                    HUMP_FRONTAL_NARROWING_RATIO * reduction_fraction * scale_anchor,
+                    sigma, "hump_reduction (frontal narrowing)",
+                )
+                _record_coverage(coverage, spec.name, a_px, 0.0)
+                region_dx = _accumulate_pinch(
+                    region_dx, landmarks,
+                    pinch.frontal_pair[0], pinch.frontal_pair[1],
+                    a_px, sigma, x_grid, y_grid,
+                )
+
+        elif spec.mechanism in ("photometric", "derived"):
+            # No geometric contribution by definition. Declared mechanisms so
+            # the registry can carry a shading-only or computed-from-others
+            # parameter without the loop having to guess.
+            continue
+
+        else:
+            raise ValueError(
+                f"Region {region.key!r} parameter {spec.name!r} declares unknown "
+                f"mechanism {spec.mechanism!r}."
+            )
+
+    return region_dx, region_dy, protected_dx, protected_dy
+
+
+def apply_facial_edit(
     image: np.ndarray,
     landmarks: List[Tuple[float, float]],
     params: Dict[str, float],
     view_type: str = "frontal",
+    regions: Optional[Sequence[Union[str, "RegionSpec"]]] = None,
     diagnostics: Optional[Dict[str, Any]] = None,
 ) -> np.ndarray:
     """
-    Computes all 6 surgical displacement fields independently, ACCUMULATES
-    them into one master (total_dx, total_dy) field, gates that field
-    through a Dynamic Isolation Bounding Box, and resamples the image with
-    exactly ONE cv2.remap call -- same architecture as the original
-    IPD-relative version, now generalized across BOTH camera views.
+    Computes every active region's displacement field independently,
+    ACCUMULATES them into one master (total_dx, total_dy), gates each region's
+    contribution through that region's own mask, and resamples the image with
+    exactly ONE cv2.remap call.
+
+    Formerly apply_rhinoplasty(), which is retained as a deprecation alias.
+    The rename is not cosmetic: this function no longer knows anything about
+    noses. It walks REGION_REGISTRY, and the nose is simply the only region in
+    it today.
 
     Why one remap call: each remap is a resample, and every resample
     introduces interpolation blur -- chaining N would compound that blur
-    N-fold AND shift landmark positions between passes. Summing fields
-    first keeps every parameter anchored to the SAME original coordinates.
+    N-fold AND shift landmark positions between passes. Summing fields first
+    keeps every parameter anchored to the SAME original coordinates. This is
+    now doubly load-bearing: with several regions active it is what stops a
+    lip edit from being applied to an already-resampled cheek edit.
 
     Why glabella-menton normalization (replacing IPD, Deliverable 3): IPD
     already fixed the "same sigma, different resolution" problem for the
-    frontal-only version, but IPD is a poor CROSS-VIEW anchor -- it
-    collapses toward zero width in profile, since the interpupillary axis
-    ends up pointing straight at the camera. Glabella-to-menton (total
-    facial height) stays visible and identifiable at essentially any yaw
-    from frontal to full profile using the SAME definition, so it's the one
-    number that normalizes both views consistently (see the "DUAL-VIEW
-    UPGRADE" constants section above for the full IPD-to-GM conversion).
+    frontal-only version, but IPD is a poor CROSS-VIEW anchor -- it collapses
+    toward zero width in profile, since the interpupillary axis ends up
+    pointing straight at the camera. Glabella-to-menton stays visible and
+    identifiable at essentially any yaw using the SAME definition.
 
     Why the KINEMATIC_MAP dispatch (Deliverable 3): a slider like
     "tip_rotation" doesn't move the same PIXEL direction in both views --
     frontal and profile cameras look down different axes of the same 3D
-    motion. Each of the 6 params is authored once as (x, y, z) weights;
-    this function reads off the two axes THIS view's own camera can see
-    (VIEW_READS) and applies displacement along THIS view's own pixel
-    plane. See the KINEMATIC_MAP block above for the full reasoning.
+    motion. Each parameter is authored once as (x, y, z) weights; this
+    function reads off the two axes THIS view's camera can see (VIEW_READS).
 
-    Why the isolation bounding box: a single Gaussian sigma controls both
-    how SMOOTH an effect looks and how FAR it physically reaches -- those
-    two concerns can't be tuned independently with one knob. Smoothstep
-    gates -- built on the same primitive in both views -- clamp the final
-    accumulated field to EXACTLY zero below the lip (both views) and
-    lateral to the cheeks (frontal: both sides; profile: the single
-    boundary a lateral photo has -- see _resolve_profile_isolation_
-    boundaries above).
+    Why per-region masks: a single Gaussian sigma controls both how SMOOTH an
+    effect looks and how FAR it physically reaches, and those two concerns
+    can't be tuned independently with one knob. resolve_region_mask gates each
+    region's accumulated field to exactly zero outside what that region owns.
+    For the nose that is the same three smoothstep locks as before; for a
+    filler region it is a feathered ROI polygon times its own locks.
 
     Args:
         image: Source BGR image (untouched original) for THIS view.
         landmarks: Per-view 2D (x, y) pixel coordinates -- the 468/478-pt
             MediaPipe topology when view_type == "frontal", or the 68-pt
-            3DDFA_V2 topology (PROFILE_LANDMARK_MAP; see
-            extract_profile_landmarks() near extract_landmarks() above)
-            when view_type == "profile".
-        params: Dict of the 6 KINEMATIC_MAP surgical sliders, each
-            expressed as a PERCENTAGE of THIS face's glabella-to-menton
-            distance (e.g. 4.0 == 4% of glabella-menton) -- NOT raw pixels,
-            NOT the old %IPD convention. All keys optional (default 0.0 /
-            no effect): dorsum_height, radix_depth, dorsum_width,
-            alar_width, tip_rotation, tip_projection.
-        view_type: "frontal" or "profile" -- selects which landmark
-            topology to read anchors from and which two KINEMATIC_MAP axes
-            (VIEW_READS[view_type]) this view's pixel plane represents.
+            3DDFA_V2 topology (PROFILE_LANDMARK_MAP) when view_type ==
+            "profile".
+        params: {parameter_name: strength}. Units are per-parameter and
+            declared on the ParamSpec: most are a PERCENTAGE of this face's
+            glabella-to-menton distance; hump_reduction is a percentage of the
+            patient's own MEASURED hump. All keys optional (default 0.0).
+        view_type: "frontal" or "profile".
+        regions: which regions to render. None means every region with a
+            non-zero parameter, which is what every caller should pass; an
+            explicit list is for tests that want one region in isolation.
         diagnostics: optional dict, FILLED IN PLACE (so the return type stays
             a bare ndarray and every existing caller keeps working). Receives
-            the traced dorsal silhouette, the target line, the measured hump
-            height, the cut-depth profile and the fold-guard result -- i.e.
-            everything needed to verify from the outside that the hump was
-            actually found and actually removed. See
-            visualize_dorsal_diagnostics().
+            the coverage report, the fold-guard result, the per-region mask
+            summary, the accumulated field, and the traced dorsal silhouette.
 
     Returns:
-        Warped BGR image, same shape as input. Guaranteed pixel-identical
-        to the input everywhere outside the (view-appropriate) Isolation
-        Bounding Box, and guaranteed fold-free (min det(J) >=
-        JACOBIAN_MIN_DET) everywhere inside it.
+        Warped BGR image, same shape as input. Guaranteed pixel-identical to
+        the input everywhere outside the active regions' masks, and guaranteed
+        fold-free (min det(J) >= JACOBIAN_MIN_DET) everywhere inside them.
     """
     if not isinstance(params, dict):
-        raise TypeError("params must be a dict of {feature_name: strength_percent_of_scale_anchor}.")
+        raise TypeError("params must be a dict of {feature_name: strength}.")
     if view_type not in VIEW_READS:
         raise ValueError(f"view_type must be one of {sorted(VIEW_READS)}, got {view_type!r}.")
 
     h, w = image.shape[:2]
     is_frontal = view_type == "frontal"
 
-    # --- Scale anchor: glabella-to-menton, now shared by BOTH views ---
+    # --- Scale anchor: glabella-to-menton, shared by BOTH views ---
     if is_frontal:
         glabella_idx, menton_idx = FRONTAL_GLABELLA_IDX, FRONTAL_MENTON_IDX
     else:
@@ -3176,9 +4348,8 @@ def apply_rhinoplasty(
         menton_idx = PROFILE_LANDMARK_MAP["menton"]
 
     # _compute_ipd() is really just "Euclidean distance between two landmark
-    # indices" -- the name predates this reuse, but the body doesn't care
-    # what the two points are called, so it's reused rather than duplicated
-    # under a second name.
+    # indices" -- the name predates this reuse, but the body doesn't care what
+    # the two points are called, so it's reused rather than duplicated.
     scale_anchor = _compute_ipd(landmarks, glabella_idx, menton_idx)
     if scale_anchor <= EPSILON:
         raise ValueError(
@@ -3189,13 +4360,11 @@ def apply_rhinoplasty(
     max_displacement = MAX_DISPLACEMENT_RATIO_GM * scale_anchor
 
     # --- Isolation boundaries, resolved ONCE up front (BUG 1 fix) ---
-    # Moved earlier than the original ordering: the profile branch's
-    # displacement blocks below need this call's *facing_sign* for their
-    # own z-axis direction, not only for the isolation mask built at the
-    # very end. Resolving once here and reusing the same `boundaries` dict
-    # in both places guarantees they can never disagree with each other --
-    # exactly the coherence BUG 1 broke when the two call sites read two
-    # different sources (one hardcoded, one not).
+    # The profile branch's displacement blocks need this call's *facing_sign*
+    # for their own z-axis direction, not only for the mask built at the end.
+    # Resolving once here and reusing the same `boundaries` dict in both places
+    # guarantees they can never disagree -- exactly the coherence BUG 1 broke
+    # when the two call sites read two different sources.
     if is_frontal:
         boundaries = _resolve_isolation_boundaries_frontal_gm(landmarks, scale_anchor)
         facing_sign = 1.0   # unused on the frontal branch -- harmless default
@@ -3210,316 +4379,66 @@ def apply_rhinoplasty(
     total_dx: np.ndarray = np.zeros((h, w), dtype=np.float32)
     total_dy: np.ndarray = np.zeros((h, w), dtype=np.float32)
 
-    # The dorsal-reduction field is accumulated SEPARATELY from the other ten
-    # parameters. It is the only field in this function that carries its own
-    # proof of fold-freedom (DORSAL_GRADIENT_HEADROOM bounds its normal-
-    # direction Jacobian at 0.375 > 0), so when the combined field is too
-    # steep the right thing to give up is the parameter that has no such
-    # guarantee -- not the hump correction the user primarily asked for. See
-    # the fold guard at the end of this function.
+    # The protected field is accumulated SEPARATELY from everything else. Today
+    # that is the dorsal reduction, the only field here that carries its own
+    # proof of fold-freedom (DORSAL_GRADIENT_HEADROOM bounds its
+    # normal-direction Jacobian at 0.375 > 0), so when the combined field is
+    # too steep the right thing to give up is a parameter that has no such
+    # guarantee -- not the hump correction the user primarily asked for. Any
+    # parameter can opt in via ParamSpec.protected_field. See the fold guard
+    # at the end of this function.
     hump_dx: np.ndarray = np.zeros((h, w), dtype=np.float32)
     hump_dy: np.ndarray = np.zeros((h, w), dtype=np.float32)
 
-    # v3.1: per-parameter coverage report. Records, for every slider the user
-    # moved, the actual pixel amplitude THIS view applied. This is what makes
-    # "that parameter isn't doing anything" a checkable statement instead of a
-    # guess: a slider that is nonzero but reports amplitude_px ~ 0 is either
-    # legitimately invisible in this view (asymmetry_correction in profile,
-    # radix_depth in frontal -- both flagged as such) or a bug. Surfaced through
-    # `diagnostics` and printed once per render by the Gradio callback.
+    # Per-parameter coverage report. Records, for every slider the user moved,
+    # the actual pixel amplitude THIS view applied. This is what makes "that
+    # parameter isn't doing anything" a checkable statement instead of a guess:
+    # a slider that is nonzero but reports amplitude_px ~ 0 is either
+    # legitimately invisible in this view (both cases flagged as such) or a
+    # bug. Surfaced through `diagnostics` and printed once per render.
     coverage: Dict[str, Dict[str, float]] = {}
 
-    # --- Per-view anchor lookup for the single-Gaussian-push parameters
-    # that exist in both views (dorsum_height uses a 3-point max-stack in
-    # both; the rest are single points). radix_idx is unused on the
-    # frontal branch below -- KINEMATIC_MAP makes radix_depth exactly
-    # (0, 0) there, so the guard skips before it's ever read. ---
-    if is_frontal:
-        nose_tip_idx = NOSE_TIP_IDX
-        dorsum_stack = DORSUM_HEIGHT_LANDMARKS
-        radix_idx = FRONTAL_GLABELLA_IDX
-    else:
-        nose_tip_idx = PROFILE_LANDMARK_MAP["nose_tip"]
-        dorsum_stack = PROFILE_LANDMARK_MAP["dorsum_bridge"]
-        radix_idx = PROFILE_LANDMARK_MAP["radix"]
+    selected = _resolve_requested_regions(regions, params)
 
-    columella_idx = FRONTAL_COLUMELLA_BASE_IDX if is_frontal else PROFILE_LANDMARK_MAP["columella_base"]
-
-    # --- 1) TIP ROTATION ---
-    tip_rotation_pct = float(params.get("tip_rotation", 0.0))
-    if tip_rotation_pct:
-        a_pct, b_pct = _kinematic_strength("tip_rotation", tip_rotation_pct, view_type)
-        sigma = TIP_ROTATION_SIGMA_RATIO_GM * scale_anchor
-        weight = _gaussian_falloff(x_grid, y_grid, landmarks[nose_tip_idx], sigma)
-        a_px = _gradient_safe_amplitude((a_pct / 100.0) * scale_anchor, sigma, "tip_rotation")
-        b_px = _gradient_safe_amplitude((b_pct / 100.0) * scale_anchor, sigma, "tip_rotation")
-        if not is_frontal:
-            # "a" reads the z (depth) axis in profile. The negation inside
-            # _profile_depth_to_map_sign is what keeps this view agreeing with
-            # the 3D mesh -- see that function (audit fix B1).
-            a_px *= _profile_depth_to_map_sign(facing_sign)
-        total_dx = total_dx + a_px * weight
-        total_dy = total_dy + b_px * weight
-        _record_coverage(coverage, "tip_rotation", a_px, b_px)
-
-    # --- 2) DORSUM HEIGHT (max-stack across the bridge, both views) ---
-    dorsum_height_pct = float(params.get("dorsum_height", 0.0))
-    if dorsum_height_pct:
-        a_pct, b_pct = _kinematic_strength("dorsum_height", dorsum_height_pct, view_type)
-        sigma = DORSUM_HEIGHT_SIGMA_RATIO_GM * scale_anchor
-        stacked = np.stack(
-            [_gaussian_falloff(x_grid, y_grid, landmarks[i], sigma) for i in dorsum_stack],
-            axis=0,
+    for region in selected:
+        region_dx, region_dy, protected_dx, protected_dy = _accumulate_region_2d(
+            region, image, landmarks, params, scale_anchor, view_type,
+            facing_sign, x_grid, y_grid, coverage, diagnostics,
         )
-        # FIX: was np.max(stacked, axis=0) -- see _smooth_max_stack's
-        # docstring for the measured crease/curvature this introduced
-        # directly on the dorsum. Still "max, not sum" in spirit (avoids
-        # overlapping tails double-amplifying), just without the kink.
-        weight = _smooth_max_stack(stacked)
-        a_px = _gradient_safe_amplitude((a_pct / 100.0) * scale_anchor, sigma, "dorsum_height")
-        b_px = _gradient_safe_amplitude((b_pct / 100.0) * scale_anchor, sigma, "dorsum_height")
-        if not is_frontal:
-            a_px *= _profile_depth_to_map_sign(facing_sign)
-        total_dx = total_dx + a_px * weight
-        total_dy = total_dy + b_px * weight
-        _record_coverage(coverage, "dorsum_height", a_px, b_px)
-
-    # --- 3) RADIX DEPTH (NEW slider -- legitimately frontal-invisible; see
-    # KINEMATIC_MAP's own comment on this parameter) ---
-    radix_depth_pct = float(params.get("radix_depth", 0.0))
-    if radix_depth_pct:
-        a_pct, b_pct = _kinematic_strength("radix_depth", radix_depth_pct, view_type)
-        if a_pct or b_pct:   # on frontal this is exactly (0, 0) -- correctly a no-op
-            sigma = RADIX_DEPTH_SIGMA_RATIO_GM * scale_anchor
-            weight = _gaussian_falloff(x_grid, y_grid, landmarks[radix_idx], sigma)
-            a_px = _gradient_safe_amplitude((a_pct / 100.0) * scale_anchor, sigma, "radix_depth")
-            b_px = _gradient_safe_amplitude((b_pct / 100.0) * scale_anchor, sigma, "radix_depth")
-            if not is_frontal:
-                a_px *= _profile_depth_to_map_sign(facing_sign)
-            total_dx = total_dx + a_px * weight
-            total_dy = total_dy + b_px * weight
-            _record_coverage(coverage, "radix_depth", a_px, b_px)
-
-    # --- 4) DORSUM WIDTH -- bilateral, BOTH views (v3.1). Was frontal-only. ---
-    dorsum_width_pct = float(params.get("dorsum_width", 0.0))
-    if dorsum_width_pct:
-        total_dx = _accumulate_bilateral(
-            total_dx, landmarks, "dorsum_width", dorsum_width_pct,
-            scale_anchor, view_type,
-            frontal_pair=DORSUM_WIDTH_LANDMARKS,
-            profile_anchor_idx=PROFILE_LANDMARK_MAP["dorsum_bridge"][1],
-            facing_sign=facing_sign, x_grid=x_grid, y_grid=y_grid,
-            coverage=coverage,
+        mask = resolve_region_mask(
+            region, landmarks, scale_anchor, view_type, x_grid, y_grid,
+            boundaries=boundaries, diagnostics=diagnostics,
         )
-
-    # --- 5) ALAR WIDTH -- bilateral, BOTH views (v3.1). Its profile branch used
-    # a z-weight of 0.05, small enough to be indistinguishable from doing
-    # nothing; it now uses the shared bilateral correlate. ---
-    alar_width_pct = float(params.get("alar_width", 0.0))
-    if alar_width_pct:
-        total_dx = _accumulate_bilateral(
-            total_dx, landmarks, "alar_width", alar_width_pct,
-            scale_anchor, view_type,
-            frontal_pair=ALAR_WIDTH_LANDMARKS,
-            profile_anchor_idx=PROFILE_LANDMARK_MAP["alar_base"],
-            facing_sign=facing_sign, x_grid=x_grid, y_grid=y_grid,
-            coverage=coverage,
-        )
-
-    # --- 6) TIP PROJECTION (renamed slider, was tip_refinement -- dedicated
-    # Z-axis push, single anchor at the tip in both views) ---
-    tip_projection_pct = float(params.get("tip_projection", 0.0))
-    if tip_projection_pct:
-        a_pct, b_pct = _kinematic_strength("tip_projection", tip_projection_pct, view_type)
-        sigma = TIP_PROJECTION_SIGMA_RATIO_GM * scale_anchor
-        weight = _gaussian_falloff(x_grid, y_grid, landmarks[nose_tip_idx], sigma)
-        a_px = _gradient_safe_amplitude((a_pct / 100.0) * scale_anchor, sigma, "tip_projection")
-        b_px = _gradient_safe_amplitude((b_pct / 100.0) * scale_anchor, sigma, "tip_projection")
-        if not is_frontal:
-            a_px *= _profile_depth_to_map_sign(facing_sign)
-        total_dx = total_dx + a_px * weight
-        total_dy = total_dy + b_px * weight
-        _record_coverage(coverage, "tip_projection", a_px, b_px)
-
-    # --- 7) DORSUM HUMP REDUCTION -- REWRITTEN (v3).
-    # No longer a translated Gaussian blob (see the long root-cause note in
-    # the constants section). The profile branch traces the real dorsal
-    # silhouette out of the pixels, measures its excess over the
-    # radix->supratip target line, and removes exactly that excess along the
-    # dorsal normal with a one-sided depth profile.
-    #
-    # SEMANTIC CHANGE, deliberate and breaking: `hump_reduction` is now
-    # "PERCENT OF THE MEASURED HUMP TO REMOVE" (0-100), not a percentage of
-    # scale_anchor. 100 == the dorsum lands on the straight target line. The
-    # right cut depth is a property of the patient's anatomy, so the code
-    # measures it instead of asking the user to guess it in face-height
-    # units. Sign is ignored (abs()): this parameter only ever removes
-    # convexity -- use dorsum_height to ADD dorsal projection. ---
-    hump_reduction_pct = abs(float(params.get("hump_reduction", 0.0)))
-    if hump_reduction_pct:
-        reduction_fraction = min(hump_reduction_pct / 100.0, 1.0)
-
-        if not is_frontal:
-            dorsal_diag: Dict[str, Any] = {}
-            hump_dx, hump_dy = build_dorsal_reduction_field(
-                image_bgr=image,
-                landmarks=landmarks,
-                bridge_indices=list(dorsum_stack),
-                radix_idx=radix_idx,
-                tip_idx=nose_tip_idx,
-                supratip_landmark_idx=PROFILE_LANDMARK_MAP["dorsum_bridge"][-1],
-                scale_anchor=scale_anchor,
-                reduction=reduction_fraction,
-                facing_sign=facing_sign,
-                diagnostics=dorsal_diag,
-            )
-            _record_coverage(
-                coverage, "hump_reduction",
-                float(dorsal_diag.get("max_cut_px", 0.0)), 0.0,
-            )
-            if diagnostics is not None:
-                diagnostics["dorsal"] = dorsal_diag
-        elif HUMP_FRONTAL_NARROWING_RATIO > 0.0:
-            # Frontal correlate: taking a hump down opens the bony roof,
-            # which osteotomies close -- so the dorsal aesthetic lines read
-            # slightly narrower from the front. A real effect, and small; the
-            # profile view is where this parameter does its actual work.
-            sigma = DORSUM_WIDTH_SIGMA_RATIO_GM * scale_anchor
-            a_px = _gradient_safe_amplitude(
-                HUMP_FRONTAL_NARROWING_RATIO * reduction_fraction * scale_anchor,
-                sigma, "hump_reduction (frontal narrowing)",
-            )
-            _record_coverage(coverage, "hump_reduction", a_px, 0.0)
-            total_dx = _accumulate_pinch(
-                total_dx, landmarks,
-                DORSUM_WIDTH_LANDMARKS[0], DORSUM_WIDTH_LANDMARKS[1],
-                a_px, sigma, x_grid, y_grid,
-            )
-
-    # --- 8) TIP WIDTH (bulbous tip) -- bilateral, BOTH views (v3.1).
-    # Was frontal-only. ---
-    tip_width_pct = float(params.get("tip_width", 0.0))
-    if tip_width_pct:
-        total_dx = _accumulate_bilateral(
-            total_dx, landmarks, "tip_width", tip_width_pct,
-            scale_anchor, view_type,
-            frontal_pair=TIP_WIDTH_LANDMARKS,
-            profile_anchor_idx=PROFILE_LANDMARK_MAP["nose_tip"],
-            facing_sign=facing_sign, x_grid=x_grid, y_grid=y_grid,
-            coverage=coverage,
-        )
-
-    # --- 9) COLUMELLA LIFT (hanging columella) ---
-    columella_lift_pct = float(params.get("columella_lift", 0.0))
-    if columella_lift_pct:
-        a_pct, b_pct = _kinematic_strength("columella_lift", columella_lift_pct, view_type)
-        sigma = COLUMELLA_SIGMA_RATIO_GM * scale_anchor
-        weight = _gaussian_falloff(x_grid, y_grid, landmarks[columella_idx], sigma)
-        a_px = _gradient_safe_amplitude((a_pct / 100.0) * scale_anchor, sigma, "columella_lift")
-        b_px = _gradient_safe_amplitude((b_pct / 100.0) * scale_anchor, sigma, "columella_lift")
-        if not is_frontal:
-            a_px *= _profile_depth_to_map_sign(facing_sign)
-        total_dx = total_dx + a_px * weight
-        total_dy = total_dy + b_px * weight
-        _record_coverage(coverage, "columella_lift", a_px, b_px)
-
-    # --- 10) SUPRATIP BREAK (profile-only micro-concavity) ---
-    supratip_break_pct = float(params.get("supratip_break", 0.0))
-    if supratip_break_pct and not is_frontal:
-        a_pct, b_pct = _kinematic_strength("supratip_break", supratip_break_pct, view_type)
-        sigma = SUPRATIP_BREAK_SIGMA_RATIO_GM * scale_anchor
-        supratip_pt = landmarks[PROFILE_LANDMARK_MAP["dorsum_bridge"][-1]]
-        tip_pt = landmarks[PROFILE_LANDMARK_MAP["nose_tip"]]
-        anchor_point = _lerp_point(supratip_pt, tip_pt, SUPRATIP_BREAK_BLEND_T)
-        weight = _gaussian_falloff(x_grid, y_grid, anchor_point, sigma)
-        a_px = (_gradient_safe_amplitude((a_pct / 100.0) * scale_anchor, sigma, "supratip_break")
-                * _profile_depth_to_map_sign(facing_sign))
-        b_px = _gradient_safe_amplitude((b_pct / 100.0) * scale_anchor, sigma, "supratip_break")
-        total_dx = total_dx + a_px * weight
-        total_dy = total_dy + b_px * weight
-        _record_coverage(coverage, "supratip_break", a_px, b_px)
-
-    # --- 11) ASYMMETRY / CROOKED NOSE CORRECTION ---
-    asymmetry_pct = float(params.get("asymmetry_correction", 0.0))
-    if asymmetry_pct and is_frontal:
-        a_pct, _ = _kinematic_strength("asymmetry_correction", asymmetry_pct, view_type)
-        a_px = (a_pct / 100.0) * scale_anchor
-        sigma = ASYMMETRY_SIGMA_RATIO_GM * scale_anchor
-        stacked = np.stack(
-            [_gaussian_falloff(x_grid, y_grid, landmarks[i], sigma) for i in dorsum_stack],
-            axis=0,
-        )
-        weight = _smooth_max_stack(stacked)  # FIX: see _smooth_max_stack docstring
-        a_px = _gradient_safe_amplitude(a_px, sigma, "asymmetry_correction")
-        _record_coverage(coverage, "asymmetry_correction", a_px, 0.0)
-        total_dx = total_dx + a_px * weight
-
-
-    # --- DYNAMIC ISOLATION BOUNDING BOX (view-specific) ---
-    # Gates the ALREADY-ACCUMULATED total field -- a single universal safety
-    # net that protects against bleed from ANY of the 6 parameters, applied
-    # exactly once, regardless of source or magnitude. Reuses the SAME
-    # `boundaries` dict resolved once near the top of this function (BUG 1
-    # fix) instead of calling _resolve_*_isolation_boundaries() a second
-    # time -- there is now exactly one boundary/facing_sign computation per
-    # apply_rhinoplasty() call, so the mask built here and the displacement
-    # direction used in blocks 1-6 above are guaranteed to agree.
-    if is_frontal:
-        lip_mask = _smoothstep_lock_mask(
-            y_grid, boundaries["lip_lock_boundary_y"], boundaries["lip_transition_band"],
-            lock_when_greater=True,
-        )
-        left_cheek_mask = _smoothstep_lock_mask(
-            x_grid, boundaries["left_lock_boundary_x"], boundaries["left_transition_band"],
-            lock_when_greater=False,
-        )
-        right_cheek_mask = _smoothstep_lock_mask(
-            x_grid, boundaries["right_lock_boundary_x"], boundaries["right_transition_band"],
-            lock_when_greater=True,
-        )
-        isolation_mask = lip_mask * left_cheek_mask * right_cheek_mask
-    else:
-        lip_mask = _smoothstep_lock_mask(
-            y_grid, boundaries["lip_lock_boundary_y"], boundaries["lip_transition_band"],
-            lock_when_greater=True,
-        )
-        horizontal_mask = _smoothstep_lock_mask(
-            x_grid, boundaries["horizontal_lock_boundary_x"], boundaries["horizontal_transition_band"],
-            lock_when_greater=boundaries["lock_when_greater"],
-        )
-        isolation_mask = lip_mask * horizontal_mask
-
-    total_dx = total_dx * isolation_mask
-    total_dy = total_dy * isolation_mask
-    hump_dx = hump_dx * isolation_mask
-    hump_dy = hump_dy * isolation_mask
+        # Gate each region with its OWN mask before summing, so one region's
+        # exclusions can never be relaxed by another region being active.
+        total_dx = total_dx + region_dx * mask
+        total_dy = total_dy + region_dy * mask
+        hump_dx = hump_dx + protected_dx * mask
+        hump_dy = hump_dy + protected_dy * mask
 
     # --- Safety clamp: bounds the field's MAGNITUDE ---
     total_dx = _soft_clamp_field(total_dx, max_displacement)
     total_dy = _soft_clamp_field(total_dy, max_displacement)
 
-    # --- NEW (v3): fold guard -- bounds the field's GRADIENT ---------------
+    # --- Fold guard -- bounds the field's GRADIENT ---------------------------
     # The magnitude clamp above cannot prevent a tear: a small displacement
-    # that varies steeply folds the image just as badly as a large one. This
-    # is the check whose absence produced the reported "hole" -- measured
+    # that varies steeply folds the image just as badly as a large one. This is
+    # the check whose absence produced the reported "hole" -- measured
     # min det(J) = +0.026 at slider -6 under the old hump code, i.e. 3% away
     # from a literal fold, with silhouette roughness 2.9x worse than the
     # untouched nose.
     #
     # Applied AFTER masking and clamping so the guarantee covers the exact
     # field cv2.remap is about to consume. (tanh's derivative is <= 1, so the
-    # clamp can only shrink gradients; the isolation mask's smoothstep bands
-    # sit far from the nose and die to exactly zero. Neither can introduce a
-    # fold of its own.)
+    # clamp can only shrink gradients; the masks' smoothstep bands die to
+    # exactly zero. Neither can introduce a fold of its own.)
     #
-    # PRIORITY: the dorsal field is added at full strength and only the other
-    # ten parameters are scaled back. The dorsal field is provably fold-free
-    # in isolation, so if the combined field is too steep the excess came from
-    # elsewhere -- scaling everything uniformly would answer "remove my hump"
-    # by removing less of the hump, which is precisely backwards. Only if
-    # zeroing the other parameters STILL leaves a fold (it cannot, given the
-    # headroom proof, but the code does not assume its own proof) is the
-    # dorsal field itself scaled.
+    # PRIORITY: the protected field is added at full strength and only the
+    # other parameters are scaled back. Scaling everything uniformly would
+    # answer "remove my hump" by removing less of the hump, which is precisely
+    # backwards. Only if zeroing the other parameters STILL leaves a fold (it
+    # cannot, given the headroom proof, but the code does not assume its own
+    # proof) is the protected field itself scaled.
     others_dx, others_dy, fold_alpha, resulting_det = _enforce_fold_free_field(
         total_dx, total_dy, JACOBIAN_MIN_DET, baseline_dx=hump_dx, baseline_dy=hump_dy
     )
@@ -3547,6 +4466,13 @@ def apply_rhinoplasty(
 
     if diagnostics is not None:
         diagnostics["coverage"] = coverage
+        diagnostics["regions"] = [region.key for region in selected]
+        diagnostics["scale_anchor"] = scale_anchor
+        # References, not copies -- estimate_filler_volume_ml and
+        # assert_additive_only both need the field that was actually consumed,
+        # and re-deriving it in the caller is how two "identical" fields drift.
+        diagnostics["total_dx"] = total_dx
+        diagnostics["total_dy"] = total_dy
         diagnostics["fold_guard"] = {
             "alpha": fold_alpha,
             "hump_alpha": hump_alpha,
@@ -3564,6 +4490,74 @@ def apply_rhinoplasty(
         borderMode=cv2.BORDER_REFLECT_101,
     )
     return warped
+
+
+def _resolve_requested_regions(
+    regions: Optional[Sequence[Union[str, "RegionSpec"]]],
+    params: Dict[str, float],
+) -> Tuple["RegionSpec", ...]:
+    """
+    `regions=None` means "every region with a non-zero parameter". Anything
+    else is taken literally, including an empty sequence, so a test can render
+    a deliberate no-op.
+    """
+    if regions is None:
+        return active_regions(params)
+    resolved: List["RegionSpec"] = []
+    for entry in regions:
+        if isinstance(entry, str):
+            if entry not in REGION_REGISTRY:
+                raise KeyError(
+                    f"{entry!r} is not a region. Known regions: "
+                    f"{sorted(REGION_REGISTRY)}"
+                )
+            resolved.append(REGION_REGISTRY[entry])
+        else:
+            resolved.append(entry)
+    return tuple(resolved)
+
+
+# ==============================================================================
+# DEPRECATION ALIASES -- CLAUDE.md §4
+# ==============================================================================
+# The nose-specific public names are kept as thin passthroughs so existing
+# notebooks, the standalone phase demos and anything already importing this
+# module keep running. They warn ONCE per name: a DeprecationWarning on every
+# call of a function invoked per-slider-release is a warning nobody reads,
+# which is the same lesson _gradient_safe_amplitude's own note records ("it was
+# printing on almost every render, which is how a real warning gets ignored").
+# ==============================================================================
+
+import functools as _functools
+import warnings as _warnings
+
+_ALIASES_WARNED: set = set()
+
+
+def _deprecated_alias(new_callable: Callable[..., Any], old_name: str,
+                      new_name: str) -> Callable[..., Any]:
+    """A passthrough that warns once. NOT a reimplementation -- the alias must
+    call the new function, so the two can never diverge in behaviour, which is
+    the entire point of keeping it."""
+    @_functools.wraps(new_callable)
+    def _alias(*args: Any, **kwargs: Any) -> Any:
+        if old_name not in _ALIASES_WARNED:
+            _ALIASES_WARNED.add(old_name)
+            _warnings.warn(
+                f"{old_name}() is deprecated and will be removed once the "
+                f"filler regions land; use {new_name}(). This module is no "
+                "longer nose-specific.",
+                DeprecationWarning, stacklevel=2,
+            )
+        return new_callable(*args, **kwargs)
+    _alias.__name__ = old_name
+    _alias.__qualname__ = old_name
+    return _alias
+
+
+apply_rhinoplasty = _deprecated_alias(
+    apply_facial_edit, "apply_rhinoplasty", "apply_facial_edit"
+)
 
 
 # ------------------------------------------------------------------------------
@@ -3843,7 +4837,7 @@ def _self_test_dorsal_reduction() -> None:
 
     for reduction_pct in (100.0, 60.0):
         report: Dict[str, Any] = {}
-        warped = apply_rhinoplasty(
+        warped = apply_facial_edit(
             image_bgr, landmarks, {"hump_reduction": reduction_pct},
             view_type="profile", diagnostics=report,
         )
@@ -4693,7 +5687,7 @@ def count_flipped_triangles(
     return int(np.count_nonzero(np.einsum("ij,ij->i", before, after) < 0.0))
 
 
-def apply_rhinoplasty_3d(
+def apply_facial_edit_3d(
     dense_mesh: Dict[str, Any],
     params: Dict[str, float],
     diagnostics: Optional[Dict[str, Any]] = None,
@@ -4821,6 +5815,11 @@ def apply_rhinoplasty_3d(
             "max_displacement": float(np.abs(displacement).max()) if displacement.size else 0.0,
         })
     return displaced
+
+
+apply_rhinoplasty_3d = _deprecated_alias(
+    apply_facial_edit_3d, "apply_rhinoplasty_3d", "apply_facial_edit_3d"
+)
 
 
 def _lerp_point_3d(a: np.ndarray, b: np.ndarray, t: float) -> np.ndarray:
@@ -6460,7 +7459,7 @@ def _self_test_b2_mesh_displacement() -> None:
 
     for percent in (100.0, 60.0):
         report: Dict[str, Any] = {}
-        displaced = apply_rhinoplasty_3d(mesh_hump, {"hump_reduction": percent}, report)
+        displaced = apply_facial_edit_3d(mesh_hump, {"hump_reduction": percent}, report)
         after_fixed = fixed_chord_convexity(displaced)
         after_re = measure_mesh_dorsal_convexity(displaced, kvi)
         intended_bow = float(report["dorsal"]["target"].min())
@@ -6495,7 +7494,7 @@ def _self_test_b2_mesh_displacement() -> None:
     low_reference = measure_mesh_dorsal_convexity(
         np.asarray(low_hump["vertices"], np.float64), low_hump["keypoint_vertex_indices"]
     )
-    low_out = apply_rhinoplasty_3d(low_hump, {"hump_reduction": 100.0}, {})
+    low_out = apply_facial_edit_3d(low_hump, {"hump_reduction": 100.0}, {})
     low_after = measure_mesh_dorsal_convexity(low_out, low_hump["keypoint_vertex_indices"])
     print(f"\n  KNOWN LIMIT -- hump apex at 0.42 (tail inside the end taper): "
           f"{low_reference['convexity']:.2f} -> {low_after['convexity']:.2f}px "
@@ -6507,7 +7506,7 @@ def _self_test_b2_mesh_displacement() -> None:
                  "tip_width", "asymmetry_correction", "hump_reduction"):
         value = 100.0 if name == "hump_reduction" else max_fold_free_slider_pct(name)
         report = {}
-        displaced = apply_rhinoplasty_3d(mesh_hump, {name: value}, report)
+        displaced = apply_facial_edit_3d(mesh_hump, {name: value}, report)
         moved = np.linalg.norm(displaced.astype(np.float64) - vertices, axis=1)
         print(f"    {name:22s} {value:6.1f} -> max {moved.max():6.2f}px, "
               f"{int(np.count_nonzero(moved > 0.05)):5d} verts, "
@@ -6518,7 +7517,7 @@ def _self_test_b2_mesh_displacement() -> None:
     print("\n  bilateral parameters must narrow symmetrically about the sagittal plane:")
     lateral_offset = (vertices - frame["midsagittal_origin"][None, :]) @ frame["lateral"]
     for name in ("dorsum_width", "alar_width", "tip_width"):
-        displaced = apply_rhinoplasty_3d(mesh_hump, {name: max_fold_free_slider_pct(name)}, {})
+        displaced = apply_facial_edit_3d(mesh_hump, {name: max_fold_free_slider_pct(name)}, {})
         lateral_move = (displaced.astype(np.float64) - vertices) @ frame["lateral"]
         left = lateral_offset < -2.0
         right = lateral_offset > 2.0
@@ -6648,31 +7647,15 @@ if RUN_STANDALONE_PHASE_DEMOS:
 # still needs verify_atlas() run against real images.
 # ==============================================================================
 
-# mediapipe topology, copied from /00-recon's landmark_atlas.py, where each of
-# these lists was decomposed out of a real FACEMESH_* connection set in-session
-# rather than recalled from memory. The COORDINATES assigned to them below are
-# synthetic; the MEMBERSHIP is mediapipe's own.
-SYNTH_VERMILION_OUTER: List[int] = [
-    0, 17, 37, 39, 40, 61, 84, 91, 146, 181, 185, 267, 269, 270, 291, 314,
-    321, 375, 405, 409,
-]
-SYNTH_VERMILION_INNER: List[int] = [
-    13, 14, 78, 80, 81, 82, 87, 88, 95, 178, 191, 308, 310, 311, 312, 317,
-    318, 324, 402, 415,
-]
-SYNTH_EYE_LEFT: List[int] = [
-    249, 263, 362, 373, 374, 380, 381, 382, 384, 385, 386, 387, 388, 390,
-    398, 466,
-]
-SYNTH_EYE_RIGHT: List[int] = [
-    7, 33, 133, 144, 145, 153, 154, 155, 157, 158, 159, 160, 161, 163, 173,
-    246,
-]
-SYNTH_FACE_OVAL: List[int] = [
-    152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54,
-    103, 67, 109, 10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
-    397, 365, 379, 378, 400, 377,
-]
+# The fixture reuses the module's own MediaPipe contour constants rather than
+# restating them -- a second copy of an index list is a second thing to get
+# wrong, and the whole point of MEDIAPIPE_*_LOOP is that those memberships were
+# derived from mediapipe's connection sets once, in /00-recon, and not again.
+SYNTH_VERMILION_OUTER: List[int] = list(MEDIAPIPE_VERMILION_OUTER_LOOP)
+SYNTH_VERMILION_INNER: List[int] = list(MEDIAPIPE_VERMILION_INNER_LOOP)
+SYNTH_EYE_LEFT: List[int] = list(MEDIAPIPE_EYE_LEFT_LOOP)
+SYNTH_EYE_RIGHT: List[int] = list(MEDIAPIPE_EYE_RIGHT_LOOP)
+SYNTH_FACE_OVAL: List[int] = list(MEDIAPIPE_FACE_OVAL_LOOP)
 
 # The frontal anchors this file actually indexes, placed so the relationships
 # the warp code relies on hold: menton below glabella, ala lateral of the
@@ -7046,17 +8029,32 @@ def _self_test_nose_regression(full: Optional[bool] = None) -> None:
           "bit-identical to the pre-refactor baseline.")
 
 
+SKIP_IMPORT_SELFTESTS: bool = os.environ.get(
+    "FACESIM_SKIP_SELFTEST", "") not in ("", "0", "false")
+if SKIP_IMPORT_SELFTESTS:
+    # A debugging escape hatch, deliberately noisy. It exists because when the
+    # nose regression DOES fail, the only way to investigate is to get a module
+    # object in hand, and a failing assertion at import means there isn't one.
+    # It is not a way to ship with the checks off: CLAUDE.md I11 requires them
+    # to pass, and nothing in this file reads this flag except the two calls
+    # below.
+    print("🚨 FACESIM_SKIP_SELFTEST is set -- import-time self-tests are "
+          "DISABLED. Sign conventions and the nose regression are UNVERIFIED "
+          "in this process. Never set this outside a debugging session.")
+
 # A depth-sign regression is silent everywhere else -- the renders still look
 # plausible, they just disagree with each other -- so it has to fail loudly at
 # the earliest possible moment. See the SIGN CONVENTION block above
 # KINEMATIC_MAP.
-_self_test_2d3d_depth_agreement()
+if not SKIP_IMPORT_SELFTESTS:
+    _self_test_2d3d_depth_agreement()
 
 # The nose regression is the region refactor's prime acceptance criterion, so
 # it runs at import too. Only the subset -- see the function's own note on why
 # the full sweep is opt-in and why a passing subset is not the definition of
 # done.
-_self_test_nose_regression()
+if not SKIP_IMPORT_SELFTESTS:
+    _self_test_nose_regression()
 
 
 # ------------------------------------------------------------------------------
@@ -7077,7 +8075,7 @@ if RUN_STANDALONE_PHASE_DEMOS:
     # ------------------------------------------------------------------------------
     # EXECUTE + QUANTITATIVE PROOF + VISUALIZE
     # ------------------------------------------------------------------------------
-    rhinoplasty_result: np.ndarray = apply_rhinoplasty(original_image, landmarks, surgical_params)
+    rhinoplasty_result: np.ndarray = apply_facial_edit(original_image, landmarks, surgical_params)
 
     # Recompute the exact same diagnostics apply_rhinoplasty used internally.
     # _compute_ipd / _resolve_isolation_boundaries are pure functions of
@@ -7299,19 +8297,11 @@ MASK_HULL_DILATE_RATIO: float = 0.030       # x scale_anchor. The per-contour co
                                              # shape.
 
 
-def _nearest_odd(value: float, minimum: int = 3) -> int:
-    """
-    Rounds to the nearest odd integer >= minimum. cv2.getStructuringElement
-    and cv2.GaussianBlur both require odd kernel dimensions -- an even size
-    either raises or silently misbehaves depending on the call -- and a
-    kernel that rounds down to 0 or 1px would silently become a no-op on an
-    unusually small or distant face, hence the floor.
-    """
-    n = int(round(value))
-    if n % 2 == 0:
-        n += 1
-    minimum = minimum if minimum % 2 == 1 else minimum + 1
-    return max(n, minimum)
+# _nearest_odd() MOVED UP to the region-mask section (search for "cv2
+# structuring elements need an odd size"). It is unchanged; it had to be
+# defined before the import-time self-tests run, and those run above this
+# point. It is still the one rounding rule shared by the FLUX mask kernels
+# and the region locks.
 
 # --- Dimension handling ---
 # Verified against installed diffusers source: FluxInpaintPipeline needs
@@ -9780,7 +10770,7 @@ def bake_uv_texture(
     return Image.fromarray(tex)
 
 
-class RhinoplastyApp:
+class FacialFillerApp:
     def __init__(self) -> None:
         # Cache slots for the heavy models -- each lazily loaded exactly once.
         self._flux_pipeline = None
@@ -10219,7 +11209,7 @@ class RhinoplastyApp:
 
         report: Dict[str, Any] = {}
         try:
-            canvas_bgr = apply_rhinoplasty(
+            canvas_bgr = apply_facial_edit(
                 state["bgr_image"], state["landmarks"], params,
                 view_type=state["view_type"], diagnostics=report,
             )
@@ -10971,6 +11961,25 @@ class RhinoplastyApp:
     def launch(self, **kwargs) -> None:
         self.demo.queue().launch(**kwargs)
 
+
+class RhinoplastyApp(FacialFillerApp):
+    """Deprecated alias for FacialFillerApp (CLAUDE.md §4).
+
+    A SUBCLASS rather than `RhinoplastyApp = FacialFillerApp`, so that
+    isinstance() checks and any existing subclass in a notebook keep working,
+    and so the warning fires on construction rather than on import."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        if "RhinoplastyApp" not in _ALIASES_WARNED:
+            _ALIASES_WARNED.add("RhinoplastyApp")
+            _warnings.warn(
+                "RhinoplastyApp is deprecated; use FacialFillerApp. This app is "
+                "no longer nose-specific.",
+                DeprecationWarning, stacklevel=2,
+            )
+        super().__init__(*args, **kwargs)
+
+
 if __name__ == "__main__":
-    app = RhinoplastyApp()
+    app = FacialFillerApp()
     app.launch(debug=True, share=True)
