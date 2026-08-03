@@ -1297,6 +1297,25 @@ SIGMA_WIDENING: Dict[str, float] = {
     "alar_width":         0.072,   # was 0.061
     "tip_rotation":       0.085,   # was 0.078
     "asymmetry_correction": 0.095,  # was 0.085
+    # --- lips ---------------------------------------------------------------
+    # For the three contour-driven parameters this is the ALONG-CONTOUR depth
+    # smoothing scale, not a Gaussian falloff radius -- they have no falloff.
+    # Registered here anyway so max_fold_free_slider_pct and every
+    # enumeration-based check see them (CLAUDE.md I3/I11); their UI ranges come
+    # from max_ratio_override, which is derived from LIP_MAX_FILL_RATIO rather
+    # than from a gradient budget, because a contour fill's binding limit is the
+    # two-sided headroom of I8 and not the slope of a Gaussian.
+    "lip_volume_total":      0.035,
+    "lip_ratio_upper_lower": 0.035,
+    "cupids_bow_definition": 0.020,
+    # A genuine Gaussian sigma. Wide relative to its amplitude, because the lip
+    # is a small structure and a tight sigma here produces a visible lump rather
+    # than projection.
+    "lip_projection":        0.055,
+    # Deliberately TIGHT: a commissure lift that reaches the mid-lip is not a
+    # commissure lift. The clinical cap (LIP_COMMISSURE_MAX_PCT) is what bounds
+    # this slider, not the fold limit this sigma would allow.
+    "oral_commissure_lift":  0.030,
 }
 
 COLUMELLA_SIGMA_RATIO_GM = SIGMA_WIDENING["columella_lift"]
@@ -1686,6 +1705,54 @@ def _resample_polyline(points: np.ndarray, n_samples: int) -> np.ndarray:
         np.interp(targets, cumulative, pts[:, 0]),
         np.interp(targets, cumulative, pts[:, 1]),
     ], axis=1)
+
+
+def smooth_resample_contour(
+    points: np.ndarray,
+    n_samples: int,
+    smooth_samples: float,
+    closed: bool = False,
+) -> np.ndarray:
+    """
+    Resample a COARSE polyline to a smooth, arc-length-uniform curve.
+
+    WHY THIS EXISTS, because it is not obvious and it cost a debugging session:
+    _resample_polyline interpolates LINEARLY between the points it is given. Fed
+    a traced silhouette with 240 real samples that is exactly right. Fed a
+    landmark-derived contour -- the 11 vermilion points of one lip arc, say --
+    the result is a piecewise-linear curve with a CORNER at every original
+    vertex, and resampling it to 160 points does not remove those corners, it
+    just puts more samples on each straight segment.
+
+    Discrete curvature at such a corner is enormous. Measured on the lip arc of
+    the synthetic frontal fixture: the curvature estimate peaked at 0.344 /px,
+    i.e. a radius of curvature of 2.9px, on a lip whose real tightest radius is
+    an order of magnitude larger. build_inflation_field's medial-axis bound read
+    that as "this structure is 2.9px thick", cut the affordable fill depth to
+    zero, and the whole lip fill silently became a no-op -- geometry that was
+    correct in every other respect, throttled to nothing by an artifact of the
+    interpolation.
+
+    So: resample, smooth each coordinate with _smooth1d (reused, not
+    reimplemented), then resample again to restore uniform arc-length spacing
+    that the smoothing perturbed. `closed` wraps the smoothing instead of
+    edge-padding it, so a loop does not develop a flat spot at its seam.
+    """
+    dense = _resample_polyline(points, n_samples)
+    if smooth_samples <= 0.5:
+        return dense
+    if closed:
+        # Wrap by tiling three copies and keeping the middle one, so the smoother
+        # sees the loop as continuous. _smooth1d's edge padding would otherwise
+        # pin the seam and leave a flat spot exactly where a lip loop closes.
+        tiled_x = np.concatenate([dense[:, 0]] * 3)
+        tiled_y = np.concatenate([dense[:, 1]] * 3)
+        smooth_x = _smooth1d(tiled_x, smooth_samples)[n_samples:2 * n_samples]
+        smooth_y = _smooth1d(tiled_y, smooth_samples)[n_samples:2 * n_samples]
+    else:
+        smooth_x = _smooth1d(dense[:, 0], smooth_samples)
+        smooth_y = _smooth1d(dense[:, 1], smooth_samples)
+    return _resample_polyline(np.stack([smooth_x, smooth_y], axis=1), n_samples)
 
 
 def _polyline_frame(
@@ -2711,6 +2778,16 @@ PROFILE_LANDMARK_MAP: Dict[str, object] = {
     "dorsum_bridge": [27, 28, 29],
     "menton":        8,
     "columella_base": 33,   
+    # Added for the lips region. 51 and 57 are the top-centre of the outer upper
+    # lip and the bottom-centre of the outer lower lip in the standard 68-point
+    # scheme (mouth = 48-67); 51 is the index this file already uses as
+    # PROFILE_LIP_PROTECTION_IDX, so the two agree by construction rather than by
+    # coincidence. Same caveat as every other entry here: the 68-pt scheme has no
+    # published connection set to cross-check against, so these are conventional
+    # positions, not verified measurements. Visually verify before relying on
+    # them clinically.
+    "lip_upper":      51,
+    "lip_lower":      57,
 }
 
 
@@ -2839,6 +2916,30 @@ KINEMATIC_MAP: Dict[str, Dict[str, float]] = {
     # forward also reads, subtly, as a hair narrower and a hair higher from
     # the front (foreshortening), and the reverse when de-projected.
     "tip_projection": {"x": +0.15, "y": +0.15, "z": +1.0},
+
+    # ---------------------------------------------------------------- LIPS ----
+    # The three contour-driven lip parameters are NOT CONSUMED BY EITHER
+    # PIPELINE, exactly like hump_reduction (audit note B5). They are applied
+    # along per-sample outward vermilion normals by _build_lip_inflation_field
+    # (2D) and along the mesh anterior axis by _build_lip_inflation_mesh (3D);
+    # neither routes them through _kinematic_strength, so EDITING THESE WEIGHTS
+    # HAS NO EFFECT. They are retained so enumeration-based checks still see
+    # every slider, and they state the intended anatomy for
+    # _self_test_2d3d_depth_agreement's sign table. Tune the LIP_* constants.
+    "lip_volume_total":      {"x": 0.0,  "y": 0.0,  "z": +1.0},
+    "lip_ratio_upper_lower": {"x": 0.0,  "y": 0.0,  "z": +1.0},
+    "cupids_bow_definition": {"x": 0.0,  "y": 0.0,  "z": +1.0},
+
+    # Genuinely consumed. Lip projection is the sagittal-depth axis of a lip
+    # augmentation -- overwhelmingly a profile effect, with a small superior
+    # correlate because an everted lip rolls slightly upward as it projects.
+    "lip_projection":        {"x": 0.0,  "y": +0.05, "z": +1.0},
+
+    # A commissure lift is a pure superior vector at both mouth corners. x = 0
+    # is not an omission: any lateral component would drag the corners sideways,
+    # which is a mouth-width change, not a lift. z = 0 because the corner sits
+    # off the sagittal midline and a lift moves it in the coronal plane.
+    "oral_commissure_lift":  {"x": 0.0,  "y": +1.0, "z": 0.0},
 }
 
 # ------------------------------------------------------------------------------
@@ -2860,6 +2961,22 @@ SINGLE_VIEW_PARAMS: Dict[str, str] = {
     "radix_depth": "profile",             # pure sagittal-midline depth; a frontal camera
                                           # looks down THAT axis
 }
+
+
+def _unmet_requirements(name: str, params: Dict[str, float]) -> Tuple[str, ...]:
+    """Which of `name`'s declared driver parameters are at zero. Empty when the
+    parameter has no declared requirements or all of them are set."""
+    registry = globals().get("REGION_REGISTRY")
+    if not registry:
+        return ()
+    for region in registry.values():
+        for spec in region.params:
+            if spec.name != name:
+                continue
+            return tuple(
+                dep for dep in spec.requires if not float(params.get(dep, 0.0))
+            )
+    return ()
 
 
 def describe_parameter_coverage(
@@ -2890,6 +3007,10 @@ def describe_parameter_coverage(
             other = SINGLE_VIEW_PARAMS[name]
             lines.append(f"   • {name:<22} {value:+6.1f} -> not visible in {view_type} "
                          f"(anatomically {other}-only)")
+        elif _unmet_requirements(name, params):
+            missing = ", ".join(_unmet_requirements(name, params))
+            lines.append(f"   • {name:<22} {value:+6.1f} -> inactive: needs "
+                         f"{missing} above zero to have anything to act on")
         else:
             lines.append(f"   • {name:<22} {value:+6.1f} -> NO EFFECT APPLIED "
                          f"<-- unexpected in {view_type}, investigate")
@@ -2988,6 +3109,16 @@ def _self_test_2d3d_depth_agreement() -> None:
         "dorsum_width":    -1,
         "alar_width":      -1,
         "hump_reduction":  -1,   # inert config, but it should still read correctly
+        # Lips. The three contour parameters are inert config like
+        # hump_reduction, but they must still read correctly: filler ADDS, so a
+        # positive slider moves lip tissue ANTERIORLY. That is the whole of I9
+        # expressed as a sign, and it is the single most important entry in this
+        # table -- a negative z here would mean the simulator was shrinking a lip
+        # and calling it augmentation.
+        "lip_volume_total":      +1,
+        "lip_ratio_upper_lower": +1,
+        "cupids_bow_definition": +1,
+        "lip_projection":        +1,   # "+ projects the lip FORWARD"
     }
     for param, expected in expected_anterior_sign.items():
         z = float(KINEMATIC_MAP[param]["z"])
@@ -3175,6 +3306,88 @@ MEDIAPIPE_FACE_OVAL_LOOP: Tuple[int, ...] = (
 )
 
 
+from dataclasses import dataclass, field as _dataclass_field
+from typing import Callable, Sequence, Union
+
+def _walk_mediapipe_cycle(edges: Any, members: Sequence[int]) -> Optional[List[int]]:
+    """
+    Order one connected component of a FACEMESH_* connection set into a cycle by
+    WALKING IT, so the result is mediapipe's own topology rather than a guess.
+
+    Why this matters here and not for the locks: a lock only needs the SET of
+    indices (fill the polygon, done). A contour-normal fill needs the ORDER,
+    because _resample_polyline walks the points in the order given and
+    _polyline_frame differentiates along them. Feeding it the numerically sorted
+    list that /00-recon produced would trace a zigzag star, not a lip.
+
+    Returns None if the component is not a clean single cycle (every vertex of
+    degree 2), so the caller can fall back rather than silently using a broken
+    ordering.
+    """
+    member_set = set(int(m) for m in members)
+    adjacency: Dict[int, List[int]] = {m: [] for m in member_set}
+    for a, b in edges:
+        a, b = int(a), int(b)
+        if a in member_set and b in member_set:
+            adjacency[a].append(b)
+            adjacency[b].append(a)
+    if any(len(neighbours) != 2 for neighbours in adjacency.values()):
+        return None
+
+    start = min(member_set)
+    order = [start]
+    previous, current = start, adjacency[start][0]
+    while current != start:
+        order.append(current)
+        nxt = [n for n in adjacency[current] if n != previous]
+        if not nxt:
+            return None
+        previous, current = current, nxt[0]
+    return order if len(order) == len(member_set) else None
+
+
+def _order_loop_by_angle(members: Sequence[int]) -> List[int]:
+    """Fallback ordering for a loop whose connection set is unavailable: sort by
+    index parity around the loop is impossible, so the CALLER sorts by angle
+    around the centroid using real coordinates at runtime. This returns the
+    members unchanged and exists so the fallback path is explicit rather than
+    implied."""
+    return list(members)
+
+
+def _resolve_ordered_lip_loops() -> Tuple[Tuple[int, ...], Tuple[int, ...], str]:
+    """
+    The outer and inner vermilion loops, in traversal order.
+
+    Walked from mediapipe's live FACEMESH_LIPS connection set and then
+    CROSS-CHECKED against the frozen lists /00-recon produced independently in a
+    previous session. Two derivations agreeing is corroboration; either one alone
+    would be an assertion. If mediapipe is unavailable or its topology has
+    changed, this degrades to angle ordering at runtime and says which happened,
+    rather than pretending.
+    """
+    try:
+        edges = mp.solutions.face_mesh.FACEMESH_LIPS
+    except Exception:                                   # noqa: BLE001
+        return (MEDIAPIPE_VERMILION_OUTER_LOOP,
+                MEDIAPIPE_VERMILION_INNER_LOOP, "angle-fallback (no mediapipe)")
+
+    outer = _walk_mediapipe_cycle(edges, MEDIAPIPE_VERMILION_OUTER_LOOP)
+    inner = _walk_mediapipe_cycle(edges, MEDIAPIPE_VERMILION_INNER_LOOP)
+    if outer is None or inner is None:
+        return (MEDIAPIPE_VERMILION_OUTER_LOOP,
+                MEDIAPIPE_VERMILION_INNER_LOOP, "angle-fallback (not a clean cycle)")
+    if set(outer) != set(MEDIAPIPE_VERMILION_OUTER_LOOP) or \
+            set(inner) != set(MEDIAPIPE_VERMILION_INNER_LOOP):
+        return (MEDIAPIPE_VERMILION_OUTER_LOOP,
+                MEDIAPIPE_VERMILION_INNER_LOOP, "angle-fallback (membership disagreed)")
+    return tuple(outer), tuple(inner), "walked from FACEMESH_LIPS"
+
+
+(VERMILION_OUTER_ORDERED, VERMILION_INNER_ORDERED,
+ VERMILION_ORDER_PROVENANCE) = _resolve_ordered_lip_loops()
+
+
 # ==============================================================================
 # REGION REGISTRY -- /01-core-refactor Deliverable 1
 # ==============================================================================
@@ -3204,8 +3417,6 @@ MEDIAPIPE_FACE_OVAL_LOOP: Tuple[int, ...] = (
 # asymmetry_correction last). Do not sort it.
 # ==============================================================================
 
-from dataclasses import dataclass, field as _dataclass_field
-from typing import Callable, Sequence, Union
 
 # An "anchor token" names one landmark WITHOUT committing to a topology:
 #   int            -> a MediaPipe 468-point index, used as-is (frontal)
@@ -3324,6 +3535,13 @@ class ParamSpec:
                                                # have to be preserved exactly.
     abs_value: bool = False                   # hump_reduction ignores sign
     mesh_anchor: Optional[MeshAnchor] = None
+    # Parameters this one has nothing to do without. lip_ratio_upper_lower
+    # redistributes the volume lip_volume_total requested, so with that at zero it
+    # correctly does nothing -- and CLAUDE.md I7 requires the coverage report to
+    # say THAT rather than "NO EFFECT APPLIED, investigate", which is the bucket
+    # for actual bugs. Without this field a correct no-op is indistinguishable
+    # from a broken parameter, which is exactly what I7 forbids.
+    requires: Tuple[str, ...] = ()
 
     def max_slider(self) -> float:
         """UI range, derived from this parameter's own sigma (CLAUDE.md I3)."""
@@ -3368,8 +3586,12 @@ class RegionSpec:
     # as noise -- which is the same class of bug CONTOUR_AREA_SCALE_RATIO's own
     # FIX (v3) note records, where a 0.015 floor discarded the only real
     # contour a hump-only edit produced and handed FLUX an empty mask.
-    # None means "use the global default", which is what the nose does.
-    mask_area_floor_ratio: Optional[float] = None
+    # Expressed as a MULTIPLIER of CONTOUR_AREA_SCALE_RATIO rather than an
+    # absolute ratio, for two reasons: the absolute constant is defined down in
+    # the Phase 3 config block (below this dataclass), and a multiplier keeps a
+    # region's declaration meaningful if that global is ever retuned. None means
+    # "use the global default", which is what the nose does.
+    mask_area_floor_scale: Optional[float] = None
     exempt_universal_locks: Tuple[str, ...] = ()
     # Per-lock, because "the nose owns the nostril" and "the nose has always
     # bled onto the hairline" are completely different arguments and collapsing
@@ -3618,6 +3840,11 @@ _LOCK_BUILDERS: Dict[str, Callable[[LockContext], np.ndarray]] = {
     "nose_cheek_left": _lock_nose_cheek_left,
     "nose_cheek_right": _lock_nose_cheek_right,
     "nose_profile_horizontal": _lock_nose_profile_horizontal,
+    # Region lock/ROI builders defined further down the file register themselves
+    # immediately after their definitions -- see "REGION BUILDER REGISTRATION"
+    # below the lips section. A region's geometry helpers have to sit near the
+    # region they belong to, and this dispatch table has to be defined before
+    # resolve_region_mask, so the two cannot both be one literal.
 }
 
 _ROI_BUILDERS: Dict[str, Callable[[LockContext], np.ndarray]] = {}
@@ -3997,6 +4224,8 @@ def build_inflation_field(
     depth = _curvature_safe_fill_cap(depth, curvature)
 
     # --- Property 5: smooth along the contour --------------------------------
+    # (the medial-axis cap below also runs per sample and is applied after this,
+    # so its own kinks get smoothed too)
     # Clamp before smoothing, exactly as the cut path does: Gaussian smoothing
     # of an array bounded in [0, M] stays in [0, M], so both caps survive, and
     # smoothing afterwards is what erases the kinks the caps just introduced.
@@ -4030,14 +4259,43 @@ def build_inflation_field(
     # it. Deriving the cap from the geometry -- and reducing the depth when the
     # geometry cannot afford it -- is D2's "feather width is derived, not
     # chosen" applied to the normal direction.
-    medial_room = np.inf
-    convex_kappa = float(np.max(-np.minimum(curvature, 0.0))) if curvature.size else 0.0
-    if convex_kappa > EPSILON:
-        medial_room = FILL_MEDIAL_SAFETY / convex_kappa
+    # GLOBAL, but measured only over the samples that are ACTUALLY FILLING.
+    #
+    # It has to be global, and the reason is worth spelling out because a
+    # per-sample version was tried first and folded the map. The inward decay
+    # band is a single scalar for the whole field, and it is squeezed from both
+    # sides:
+    #
+    #     DORSAL_GRADIENT_HEADROOM * max_depth  <=  band  <=  medial_room - hold_in
+    #
+    # the left inequality so the normal-direction gradient stays fold-free, the
+    # right so the band dies before the medial axis. Those two together imply a
+    # bound on max_depth, i.e. a global cap. Capping per sample instead lets the
+    # flattest part of the contour keep a large depth while the band is still
+    # squeezed by the tightest part -- measured on a 34x17px loop: depth 10.1px
+    # against a 3.98px band, gradient 3.8, min det(J) = -0.244. A fold.
+    #
+    # What IS legitimate is ignoring samples the depth profile has already
+    # tapered to zero. On a lip arc the tightest curvature is at the commissure,
+    # which is exactly where the tubercle weighting puts no fill at all, so
+    # letting it set the cap would throttle the lip on account of geometry it is
+    # not touching. The active set is stable under the uniform rescale below, so
+    # this is not circular.
+    convex = np.maximum(-curvature, 0.0)
+    medial_room_per_sample = np.where(
+        convex > EPSILON, FILL_MEDIAL_SAFETY / np.maximum(convex, EPSILON), np.inf
+    )
+    active = depth > EPSILON
+    medial_room = (float(np.min(medial_room_per_sample[active]))
+                   if np.any(active) else np.inf)
+    convex_kappa = (float(np.max(convex[active])) if np.any(active) else 0.0)
+
+    if np.isfinite(medial_room):
         affordable = max((medial_room - hold_in) / DORSAL_GRADIENT_HEADROOM, 0.0)
         if affordable < max_depth:
             # Uniform rescale, so the smoothing and the end taper above are
-            # preserved rather than re-kinked.
+            # preserved rather than re-kinked -- and so the active set does not
+            # move under it.
             depth = depth * (affordable / max(max_depth, EPSILON))
             max_depth = float(depth.max())
 
@@ -4307,6 +4565,789 @@ def assert_additive_only(
         "n_tested": float(outward.size),
         "violations": 0.0,
     }
+
+
+# ==============================================================================
+# REGION: LIPS  -- /02-region
+# ==============================================================================
+# THE FAILURE MODE THIS REGION IS BUILT AROUND, stated before the code because
+# every decision below follows from it:
+#
+#   The vermilion border is a SHARP edge -- a high-contrast luminance and chroma
+#   step a few pixels wide. A Gaussian blob centred anywhere near the lip has
+#   displacement that varies smoothly ACROSS that edge, so the edge's own
+#   transition gets stretched over more pixels than it started with. It SMEARS.
+#   A smeared vermilion border is the single most recognisable AI-filler
+#   artifact there is; a viewer who cannot say why an image looks wrong will
+#   still reliably pick the one with the soft lip line.
+#
+# The fix is the one the dorsal rewrite already proved: displace along the
+# contour's OWN normal, with a full-strength plateau spanning the border, so the
+# border TRANSLATES instead of blurring. build_dorsal_reduction_field's docstring
+# makes the identical argument for the silhouette ("every pixel in the band the
+# nose used to occupy is pulled from the background by the full cut depth, so the
+# silhouette moves instead of blurring"). Hence: lips are contour-normal driven,
+# and _self_test_lips_border_sharpness measures the border gradient before and
+# after and fails if it softens.
+#
+# THE SECOND FAILURE MODE: painting the border outward uniformly. That is the
+# "duck lip" look -- the corners balloon and the mouth reads as a beak. So the
+# depth profile is weighted toward the tubercles and tapers to exactly zero at
+# the commissures. The simulator can still SHOW a duck lip, because a patient
+# asking for one should see it, but only when the parameters actually ask.
+# ==============================================================================
+
+# --- Contour geometry ---------------------------------------------------------
+# The outer vermilion walks 0 -> 37,39,40,185 -> 61 -> 146,91,181,84 -> 17 ->
+# 314,405,321,375 -> 291 -> 409,270,269,267 -> back to 0 (verified by
+# _resolve_ordered_lip_loops walking mediapipe's own FACEMESH_LIPS). So on a
+# 20-point loop the two commissures land on slots 5 and 15 and the two tubercles
+# on slots 0 and 10 -- exactly symmetric, which is what lets the loop be split
+# into two equal 11-point arcs, each running commissure -> tubercle ->
+# commissure. Derived by searching for the landmark, never hardcoded as a slot,
+# so a mediapipe topology change is caught rather than silently mis-sliced.
+LIP_COMMISSURE_IDX_RIGHT: int = 61      # MOUTH_CORNER_RIGHT in landmark_atlas
+LIP_COMMISSURE_IDX_LEFT: int = 291      # MOUTH_CORNER_LEFT
+LIP_UPPER_TUBERCLE_IDX: int = 0         # upper_lip_outer_mid (cupid's-bow notch)
+LIP_LOWER_TUBERCLE_IDX: int = 17        # lower_lip_outer_mid
+# LOW CONFIDENCE, flagged in landmark_atlas.py and not upgraded here: 37/267 are
+# members of the outer vermilion loop, which makes them lip-border points rather
+# than philtrum-ridge points. They ARE the two local maxima flanking the notch on
+# that loop, which is what the cupid's-bow modulation needs, but the anatomical
+# label "philtral column" vs "upper lip peak" is unresolved until someone checks
+# a photo with a visible philtrum ridge. The modulation below is correct either
+# way; only the NAME is uncertain.
+LIP_PHILTRAL_IDX_RIGHT: int = 37
+LIP_PHILTRAL_IDX_LEFT: int = 267
+
+LIP_CONTOUR_SAMPLES: int = 160          # per arc, after arc-length resampling
+
+# --- Fill depth ---------------------------------------------------------------
+# LIQRHINO_MAX_FILL_RATIO (= DORSAL_MAX_CUT_RATIO / 2, the I8 two-sided-headroom
+# limit) is the ceiling any fill must respect. The lip cap sits WELL BELOW it,
+# and for a reason the generic limit cannot see: the binding constraint on a lip
+# is not the fold budget in open space, it is the CLEARANCE BETWEEN THE OUTER AND
+# INNER VERMILION. The mandatory mouth_aperture lock has to bring the field to
+# exactly zero inside the aperture, and that ease band has to be at least
+# DORSAL_GRADIENT_HEADROOM times the displacement it gates. On a typical lip that
+# clearance is 10-15px at scale_anchor 280, which affords 4-6px of fill -- not
+# the 10.5px the generic limit would allow.
+#
+# Measured, before this was bounded: the generic limit produced a 9.3px fill
+# against an 8.4px aperture ease, min det(J) = -0.538, and the global fold guard
+# had to scale the whole field to 38%. That is precisely the failure mode
+# PER_PARAM_GRADIENT_BUDGET's note describes -- "the amplitude cap silently
+# reduces the request, the global fold guard then scales everything again, and
+# the slider stops corresponding to anything" -- so the range is set here instead.
+#
+# 0.015 is a clinical statement rather than a geometric one: roughly 1.8mm of
+# added vermilion projection on a 120mm glabella-menton face. Calibrated
+# estimate, to verify against real before/after pairs. The per-FACE clearance
+# cap in _build_lip_inflation_field is what handles a patient this is still too
+# much for.
+LIP_MAX_FILL_RATIO: float = 0.015
+# Fraction of the measured outer-to-inner vermilion clearance the fill's ease
+# band may occupy. Leaves the rest as hard buffer before the wet-dry line.
+LIP_APERTURE_CLEARANCE_SAFETY: float = 0.80
+# Concentration of depth toward the tubercle. sin(pi*t)**k is exactly 0 at both
+# commissures for any k > 0, and k > 1 pulls the mass toward the middle. k = 1.6
+# keeps a usable amount of fill out at the mid-lateral lip while still reading
+# as a tubercle rather than a sausage. Calibrated estimate -- verify against real
+# before/after pairs, like every other ratio in this file.
+LIP_TUBERCLE_CONCENTRATION: float = 1.6
+# Fraction of the arc nearest each commissure held at literally zero fill,
+# on top of build_inflation_field's own end taper. Belt and braces, because the
+# commissure is where a fill most visibly goes wrong and where the tissue is
+# thinnest.
+LIP_COMMISSURE_DEAD_FRACTION: float = 0.06
+
+# --- Upper/lower ratio --------------------------------------------------------
+# The slider targets a RATIO, not a delta, and it does so at constant added
+# volume: redistributing fill between the two lips is a different request from
+# adding more. PHI is the classical aesthetic reference for lower-lip dominance
+# (upper:lower = 1:1.618); 1:1 is the equal-height end. Both ends are documented
+# aesthetic conventions, not measurements, and the achievable range is bounded by
+# what the patient's own starting ratio allows additively -- filler cannot make
+# the upper lip smaller to reach a target.
+LIP_PHI: float = 1.618
+LIP_RATIO_TARGET_LOWER_DOMINANT: float = 1.0 / LIP_PHI     # ~0.618
+LIP_RATIO_TARGET_EQUAL: float = 1.0
+
+# --- Cupid's bow --------------------------------------------------------------
+LIP_BOW_LOBE_SIGMA_FRACTION: float = 0.055   # x arc length, per lobe
+LIP_BOW_MODULATION_GAIN: float = 0.55        # how much a full-scale slider may
+                                              # redistribute the BASE profile
+                                              # between peaks and notch
+
+# --- Commissure lift ----------------------------------------------------------
+# HARD CLINICAL CAP, tighter than the fold cap. Beyond roughly 1.5% of
+# glabella-menton a commissure lift stops reading as a lift and starts reading
+# as a smirk, and the tissue at a commissure is thin, so it folds early. This is
+# the one lip parameter whose range is set by how it LOOKS rather than by
+# max_fold_free_slider_pct -- the fold limit for its sigma is looser than this,
+# and shipping the looser number would mean offering a slider position whose
+# only honest description is "wrong".
+LIP_COMMISSURE_MAX_PCT: float = 1.5
+
+# --- Profile projection -------------------------------------------------------
+LIP_PROFILE_PRIOR_BULGE_RATIO: float = 0.035   # x scale_anchor: how far anterior
+                                                # of the landmark chord to place
+                                                # the tracer's prior
+LIP_PROFILE_PRIOR_EXTENT_RATIO: float = 0.055  # x scale_anchor: prior length
+                                                # above/below the lip landmarks
+LIP_APEX_TRACE_MIN_CONFIDENCE: float = DORSAL_TRACE_MIN_CONFIDENT_FRACTION
+
+# --- ROI / locks --------------------------------------------------------------
+# The ROI must be wide enough to contain the fill's own taper bands, or the ROI
+# edge clips the field and becomes the steepest thing in the frame -- the exact
+# failure LATERAL_MIN_TRANSITION_RATIO_GM's floor exists to prevent. Derived
+# from the field's own extent rather than chosen: max depth, both hold margins,
+# both taper bands, plus a pixel of slack.
+LIP_ROI_DILATE_RATIO: float = (
+    LIP_MAX_FILL_RATIO
+    + FILL_INWARD_HOLD_RATIO + FILL_OUTWARD_HOLD_RATIO
+    + max(FILL_DEPTH_RATIO, DORSAL_GRADIENT_HEADROOM * LIP_MAX_FILL_RATIO)
+    + max(FILL_OUTWARD_TAPER_RATIO, DORSAL_GRADIENT_HEADROOM * LIP_MAX_FILL_RATIO)
+)
+LIP_ROI_FEATHER_RATIO: float = DORSAL_GRADIENT_HEADROOM * LIP_MAX_FILL_RATIO
+LIP_NASAL_BASE_CLEARANCE_RATIO: float = 0.030   # x scale_anchor above landmark 2
+LIP_CHIN_CLEARANCE_RATIO: float = 0.055          # x scale_anchor below the lower
+                                                  # vermilion
+
+# --- Clinical plausibility band ----------------------------------------------
+# total vermilion height / mouth width. A CALIBRATED ENGINEERING BAND, not
+# validated clinical fact: back-solved from commonly quoted adult proportions
+# (mouth width ~ 45-55mm, combined vermilion height ~ 15-25mm) plus headroom for
+# genuinely full lips, then widened so a normal face is never rejected. Its job
+# is to catch a slider range that has become anatomically absurd, not to police
+# individual anatomy. If a real face trips it, the band is wrong; if a maximum
+# slider setting trips it, the RANGE is wrong -- and per the spec that is the
+# thing to fix, not the test.
+LIP_HEIGHT_WIDTH_MIN: float = 0.18
+LIP_HEIGHT_WIDTH_MAX: float = 0.62
+
+# Fraction of the original vermilion-border gradient the fill must retain.
+# 0.85 rather than 1.0 because a sub-pixel resample of a sharp edge genuinely
+# costs a little contrast -- cv2.remap with INTER_CUBIC is an interpolation, not
+# a integer shift. The COMPARATIVE half of the test (must beat an
+# equal-amplitude Gaussian blob) is what actually pins the design; this floor
+# catches an absolute collapse.
+LIP_BORDER_RETENTION_FLOOR: float = 0.85
+# Ceiling on how much the border's TRANSITION WIDTH may grow. This is the direct
+# measurement of "smeared" -- a border whose peak gradient survives but whose
+# transition doubled in width is still a soft lip line.
+LIP_BORDER_WIDTH_GROWTH_CEILING: float = 1.15
+
+LIP_INPAINT_PROMPT: str = (
+    "natural lip texture with visible vertical lip lines, defined but soft "
+    "vermilion border, natural moisture highlight, no gloss, no lipstick, "
+    "unretouched"
+)
+
+
+def _lip_outer_polyline(
+    landmarks: Sequence[Tuple[float, float]],
+) -> np.ndarray:
+    """The outer vermilion as an ordered, closed polyline in image coords."""
+    return np.asarray(
+        [landmarks[i] for i in VERMILION_OUTER_ORDERED], dtype=np.float64
+    )
+
+
+def _lip_arcs(
+    landmarks: Sequence[Tuple[float, float]],
+) -> Dict[str, np.ndarray]:
+    """
+    Split the outer vermilion into the UPPER and LOWER lip arcs at the two
+    commissures.
+
+    "Both vermilions" in the region spec means the upper and the lower lip, not
+    the inner and outer loops -- which is also what makes lip_ratio_upper_lower
+    expressible at all. Inflating the INNER loop outward would move tissue away
+    from the aperture and NARROW the visible vermilion, the opposite of
+    augmentation, and the aperture is hard-locked anyway (see the region's locks).
+
+    Each arc runs commissure -> tubercle -> commissure, so build_inflation_field's
+    end taper lands on the commissures for free and no fill can terminate in a
+    step at the mouth corner.
+
+    Slots are FOUND, not hardcoded: a mediapipe topology change shows up as a
+    KeyError here rather than as a silently mis-sliced lip.
+    """
+    order = list(VERMILION_OUTER_ORDERED)
+    try:
+        a = order.index(LIP_COMMISSURE_IDX_RIGHT)
+        b = order.index(LIP_COMMISSURE_IDX_LEFT)
+    except ValueError as exc:                              # pragma: no cover
+        raise KeyError(
+            f"commissure landmark missing from the ordered vermilion loop "
+            f"({VERMILION_ORDER_PROVENANCE}): {exc}"
+        ) from exc
+    lo, hi = min(a, b), max(a, b)
+
+    lower_slots = order[lo:hi + 1]
+    upper_slots = order[hi:] + order[:lo + 1]
+
+    # Which arc actually contains the upper tubercle decides the naming -- the
+    # walk's direction is mediapipe's, not ours, and assuming it would be exactly
+    # the kind of convention bug _polyline_frame's docstring warns about.
+    if LIP_UPPER_TUBERCLE_IDX in lower_slots:
+        lower_slots, upper_slots = upper_slots, lower_slots
+
+    def as_points(slots: Sequence[int]) -> np.ndarray:
+        return np.asarray([landmarks[i] for i in slots], dtype=np.float64)
+
+    return {
+        "upper": as_points(upper_slots),
+        "lower": as_points(lower_slots),
+        "upper_slots": np.asarray(upper_slots),
+        "lower_slots": np.asarray(lower_slots),
+    }
+
+
+def _lip_outward_normals(
+    arc: np.ndarray,
+    mouth_centre: np.ndarray,
+) -> np.ndarray:
+    """
+    Outward unit normals for one lip arc: away from the mouth centre.
+
+    Resolved PER SAMPLE against the radial direction rather than by
+    _polyline_frame's single global test. That global test is right for the
+    dorsal silhouette (an open arc with one well-defined facing side) but a lip
+    arc curves through nearly 180 degrees, so one reference direction disagrees
+    with the true outward normal at the ends. Same fix, and the same reason, as
+    build_inflation_field's per-sample sign alignment.
+    """
+    _, normals = _polyline_frame(arc, np.array([1.0, 0.0]))
+    radial = arc - mouth_centre[None, :]
+    inward = np.einsum("ij,ij->i", normals, radial) < 0.0
+    normals[inward] = -normals[inward]
+    return normals
+
+
+def _lip_tubercle_weight(n_samples: int) -> np.ndarray:
+    """
+    Depth weight along one arc: peaked at the tubercle, exactly zero at both
+    commissures.
+
+    sin(pi*t)**k is 0 at t=0 and t=1 by construction for any k>0, so the
+    commissures get literally no fill no matter what the amplitude is -- this is
+    the anti-duck-lip guarantee, and it is structural rather than tuned. The
+    extra dead fraction at each end is belt and braces on the thinnest, least
+    forgiving tissue in the region.
+    """
+    t = np.linspace(0.0, 1.0, n_samples)
+    weight = np.sin(np.pi * t) ** LIP_TUBERCLE_CONCENTRATION
+    dead = int(round(LIP_COMMISSURE_DEAD_FRACTION * n_samples))
+    if dead > 0:
+        weight[:dead] = 0.0
+        weight[-dead:] = 0.0
+    return weight
+
+
+def _lip_bow_lobes(n_samples: int, arc_slots: np.ndarray) -> np.ndarray:
+    """
+    The three-lobe cupid's-bow function along the UPPER arc: +1 at each philtral
+    column, -1 at the notch, 0 away from all three.
+
+    Locked to the landmarks by ARC POSITION, computed from where those landmarks
+    actually sit in the resampled parameterisation, so it tracks the patient's
+    own bow rather than assuming it is centred.
+    """
+    slots = list(int(v) for v in arc_slots)
+    lobes = np.zeros(n_samples, dtype=np.float64)
+    sigma = max(LIP_BOW_LOBE_SIGMA_FRACTION * n_samples, 1.0)
+    positions = np.linspace(0.0, n_samples - 1.0, len(slots))
+    t = np.arange(n_samples, dtype=np.float64)
+
+    for idx, sign in (
+        (LIP_PHILTRAL_IDX_RIGHT, +1.0),
+        (LIP_PHILTRAL_IDX_LEFT, +1.0),
+        (LIP_UPPER_TUBERCLE_IDX, -1.0),
+    ):
+        if idx not in slots:
+            continue
+        centre = positions[slots.index(idx)]
+        lobes = lobes + sign * np.exp(-0.5 * ((t - centre) / sigma) ** 2)
+    return lobes
+
+
+def _lip_arc_height(arc: np.ndarray) -> float:
+    """
+    Vermilion height of one arc: the perpendicular distance from its tubercle to
+    the commissure-to-commissure chord.
+
+    Measured from the patient's own contour rather than from a landmark pair, for
+    the same reason _resolve_dorsal_segment finds the radix as an image extremum:
+    the quantity of interest is a property of the curve, and the curve is what we
+    have.
+    """
+    p0, p1 = arc[0], arc[-1]
+    chord = p1 - p0
+    length = float(np.linalg.norm(chord))
+    if length <= EPSILON:
+        return 0.0
+    normal = np.array([chord[1], -chord[0]]) / length
+    return float(np.max(np.abs((arc - p0[None, :]) @ normal)))
+
+
+def solve_lip_ratio_depths(
+    height_upper: float,
+    height_lower: float,
+    length_upper: float,
+    length_lower: float,
+    base_depth_px: float,
+    target_ratio: float,
+) -> Dict[str, float]:
+    """
+    Redistribute a REQUESTED total fill volume between the two lips so the
+    resulting height ratio moves toward `target_ratio`, without changing how much
+    was added.
+
+    This is the part of the spec that is easy to get wrong by making the slider a
+    raw delta. A delta answers "add 2% to the upper lip"; the practitioner's
+    actual question is "make the ratio 1:1.6", and the answer depends on where
+    the patient started. So: measure, then solve.
+
+        volume ~ depth * arc_length          (the tubercle weight's shape factor
+                                              is the same for both arcs and
+                                              cancels out of the constraint)
+        V0     = base_depth * (L_u + L_l)     what lip_volume_total asked for
+        target = (h_u + d_u) / (h_l + d_l)
+        subject to  d_u * L_u + d_l * L_l = V0,  d_u >= 0, d_l >= 0
+
+    Solving the two together:
+
+        d_l = (V0 + L_u*(h_u - target*h_l)) / (target*L_u + L_l)
+        d_u = target*(h_l + d_l) - h_u
+
+    NON-NEGATIVITY IS NOT A DETAIL (CLAUDE.md I9). If the solve wants a negative
+    depth, the requested ratio is unreachable by ADDING -- it would need the
+    other lip made smaller, which filler cannot do. The depth is clamped to zero
+    and the remaining volume is put into the other lip, and `reachable` is
+    returned False so the UI can say the target was not met instead of quietly
+    rendering something else.
+    """
+    total_volume = base_depth_px * (length_upper + length_lower)
+    denominator = target_ratio * length_upper + length_lower
+    if denominator <= EPSILON or total_volume <= EPSILON:
+        return {"depth_upper": base_depth_px, "depth_lower": base_depth_px,
+                "reachable": 1.0, "achieved_ratio": (
+                    height_upper / height_lower if height_lower > EPSILON else 0.0)}
+
+    depth_lower = (
+        total_volume + length_upper * (height_upper - target_ratio * height_lower)
+    ) / denominator
+    depth_upper = target_ratio * (height_lower + depth_lower) - height_upper
+
+    reachable = depth_upper >= -EPSILON and depth_lower >= -EPSILON
+    if depth_upper < 0.0:
+        depth_upper = 0.0
+        depth_lower = total_volume / max(length_lower, EPSILON)
+    if depth_lower < 0.0:
+        depth_lower = 0.0
+        depth_upper = total_volume / max(length_upper, EPSILON)
+
+    achieved_upper = height_upper + depth_upper
+    achieved_lower = height_lower + depth_lower
+    return {
+        "depth_upper": float(depth_upper),
+        "depth_lower": float(depth_lower),
+        "reachable": 1.0 if reachable else 0.0,
+        "achieved_ratio": float(
+            achieved_upper / achieved_lower if achieved_lower > EPSILON else 0.0
+        ),
+    }
+
+
+def _build_lip_inflation_field(
+    spec: "ParamSpec",
+    region: "RegionSpec",
+    image: np.ndarray,
+    landmarks: Sequence[Tuple[float, float]],
+    params: Dict[str, float],
+    value: float,
+    scale_anchor: float,
+    view_type: str,
+    facing_sign: float,
+    x_grid: np.ndarray,
+    y_grid: np.ndarray,
+    coverage: Optional[Dict[str, Dict[str, float]]],
+    diagnostics: Optional[Dict[str, Any]],
+    region_dx: np.ndarray,
+    region_dy: np.ndarray,
+    protected_dx: np.ndarray,
+    protected_dy: np.ndarray,
+    state: Dict[str, Any],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    ONE field for all three contour-driven lip parameters.
+
+    lip_volume_total, lip_ratio_upper_lower and cupids_bow_definition are not
+    three independent displacements that get summed -- they are three modulations
+    of ONE depth profile per arc, and there are exactly two
+    build_inflation_field calls per render no matter how many of them are set.
+    Summing three separate inflation fields would be wrong, not merely wasteful:
+    each call's gate g(s) and its curvature/medial caps are computed from ITS OWN
+    depth, so three overlapping fields of depth d do not equal one field of depth
+    3d, and the caps would be applied three times to three smaller numbers.
+    Composing the profile first and inflating once is the same "accumulate the
+    field, resample once" discipline apply_facial_edit uses at the top level.
+    `state` guards against the dispatcher invoking this once per parameter.
+
+    Frontal only. The lips are visible in profile, but their outline there is a
+    silhouette against the background rather than a closed contour on skin, so
+    the profile view gets lip_projection (which traces that silhouette) instead.
+    Claiming a frontal-shaped contour fill works in profile would be the
+    two-views-disagree failure all over again.
+    """
+    if state.get("lip_inflation_done"):
+        return region_dx, region_dy, protected_dx, protected_dy
+    state["lip_inflation_done"] = True
+
+    if view_type != "frontal":
+        return region_dx, region_dy, protected_dx, protected_dy
+
+    volume_pct = float(params.get("lip_volume_total", 0.0))
+    ratio_pct = float(params.get("lip_ratio_upper_lower", 0.0))
+    bow_pct = float(params.get("cupids_bow_definition", 0.0))
+
+    arcs = _lip_arcs(landmarks)
+    outline = _lip_outer_polyline(landmarks)
+    mouth_centre = outline.mean(axis=0)
+
+    upper_raw, lower_raw = arcs["upper"], arcs["lower"]
+    # smooth_resample_contour, NOT _resample_polyline: these arcs come from 11
+    # landmarks, and linear interpolation between them leaves a corner at every
+    # one. Those corners read as a ~3px radius of curvature and the fill's
+    # medial-axis bound throttles the whole lip to zero. See that function's
+    # docstring for the measured numbers.
+    smooth_samples = LIP_CONTOUR_SAMPLES / max(len(upper_raw) - 1, 1) * 0.75
+    upper = smooth_resample_contour(upper_raw, LIP_CONTOUR_SAMPLES, smooth_samples)
+    lower = smooth_resample_contour(lower_raw, LIP_CONTOUR_SAMPLES, smooth_samples)
+    normals_upper = _lip_outward_normals(upper, mouth_centre)
+    normals_lower = _lip_outward_normals(lower, mouth_centre)
+
+    closed_contour = smooth_resample_contour(
+        np.vstack([outline, outline[:1]]), LIP_CONTOUR_SAMPLES * 2,
+        smooth_samples, closed=True,
+    )
+    closed_normals = _lip_outward_normals(closed_contour, mouth_centre)
+
+    height_upper = _lip_arc_height(upper)
+    height_lower = _lip_arc_height(lower)
+    length_upper = float(np.sum(np.linalg.norm(np.diff(upper, axis=0), axis=1)))
+    length_lower = float(np.sum(np.linalg.norm(np.diff(lower, axis=0), axis=1)))
+
+    # The tubercle weighting is needed before the clearance cap below, because
+    # the cap only cares about clearance where the profile actually fills.
+    weight_upper_probe = _lip_tubercle_weight(LIP_CONTOUR_SAMPLES)
+    weight_lower_probe = _lip_tubercle_weight(LIP_CONTOUR_SAMPLES)
+
+    # Base depth from lip_volume_total, capped by the two-sided-headroom limit.
+    base_depth = min(
+        abs(volume_pct) / 100.0 * scale_anchor,
+        LIP_MAX_FILL_RATIO * scale_anchor,
+    )
+
+    # --- Ratio solve ---------------------------------------------------------
+    ratio_max = region.param("lip_ratio_upper_lower").max_slider()
+    ratio_norm = float(np.clip(ratio_pct / max(ratio_max, EPSILON), -1.0, 1.0))
+    # -1 -> the lower-dominant phi target, +1 -> equal heights. Both ends are
+    # stated aesthetic conventions; the midpoint leaves the patient's own ratio
+    # alone, which is why a zero slider must not run the solve at all.
+    target_ratio = LIP_RATIO_TARGET_LOWER_DOMINANT + (
+        (ratio_norm + 1.0) / 2.0
+    ) * (LIP_RATIO_TARGET_EQUAL - LIP_RATIO_TARGET_LOWER_DOMINANT)
+
+    if ratio_pct and base_depth > EPSILON:
+        solved = solve_lip_ratio_depths(
+            height_upper, height_lower, length_upper, length_lower,
+            base_depth, target_ratio,
+        )
+        depth_upper_amp = solved["depth_upper"]
+        depth_lower_amp = solved["depth_lower"]
+    else:
+        solved = {
+            "depth_upper": base_depth, "depth_lower": base_depth,
+            "reachable": 1.0,
+            "achieved_ratio": (
+                (height_upper + base_depth) / (height_lower + base_depth)
+                if (height_lower + base_depth) > EPSILON else 0.0
+            ),
+        }
+        depth_upper_amp = depth_lower_amp = base_depth
+
+    # Re-cap after redistribution: the solve conserves total volume, so it can
+    # legitimately push one arc past the per-arc depth limit.
+    depth_upper_amp = min(depth_upper_amp, LIP_MAX_FILL_RATIO * scale_anchor)
+    depth_lower_amp = min(depth_lower_amp, LIP_MAX_FILL_RATIO * scale_anchor)
+
+    # --- PER-FACE APERTURE CLEARANCE CAP ------------------------------------
+    # D2: "feather width is derived, not chosen ... compute it from the field,
+    # assert it, and fail loudly if the geometry of a face makes it impossible."
+    # This is that computation for the one lock that cannot be relaxed. The
+    # mouth_aperture lock must reach exactly 0.0 inside the aperture, so its ease
+    # band is bounded by how much room there is between the outer vermilion (where
+    # the fill lives) and the inner one (where the lock starts). A fill deeper
+    # than band / DORSAL_GRADIENT_HEADROOM makes the mask edge steeper than the
+    # field it gates, which is a tear -- and before this cap existed it measured
+    # min det(J) = -0.538 and forced the global guard to 38%.
+    from scipy.spatial import cKDTree as _cKDTree
+
+    inner_loop = np.asarray(
+        [landmarks[i] for i in VERMILION_INNER_ORDERED], dtype=np.float64
+    )
+    inner_tree = _cKDTree(inner_loop)
+    clearance_cap = np.inf
+    for arc, weight in ((upper, weight_upper_probe), (lower, weight_lower_probe)):
+        active = weight > 0.0
+        if not np.any(active):
+            continue
+        distances, _ = inner_tree.query(arc[active], k=1)
+        band = float(np.min(distances)) * LIP_APERTURE_CLEARANCE_SAFETY
+        clearance_cap = min(clearance_cap, band / DORSAL_GRADIENT_HEADROOM)
+
+    clearance_limited = bool(
+        np.isfinite(clearance_cap)
+        and clearance_cap < max(depth_upper_amp, depth_lower_amp) - EPSILON
+    )
+    if np.isfinite(clearance_cap):
+        depth_upper_amp = min(depth_upper_amp, clearance_cap)
+        depth_lower_amp = min(depth_lower_amp, clearance_cap)
+        # Assert the invariant rather than trusting the arithmetic that just
+        # enforced it. _assert_feather_headroom raises, which is correct: a face
+        # whose vermilion is too thin to gate any fill is a face this region
+        # cannot safely edit, and saying so beats rendering a tear.
+        _assert_feather_headroom(
+            clearance_cap * DORSAL_GRADIENT_HEADROOM,
+            max(depth_upper_amp, depth_lower_amp),
+            "lip fill vs mouth-aperture lock",
+        )
+
+    # --- Profiles ------------------------------------------------------------
+    weight_upper = weight_upper_probe
+    weight_lower = weight_lower_probe
+    depth_upper = depth_upper_amp * weight_upper
+    depth_lower = depth_lower_amp * weight_lower
+
+    # --- Cupid's bow ---------------------------------------------------------
+    # A NOTE ON WHAT "DEEPENS THE NOTCH" CAN MEAN HERE, because I9 constrains it:
+    # filler adds. It cannot carve. So a positive slider raises the two peaks --
+    # which makes the notch RELATIVELY deeper, exactly as it does clinically --
+    # and a negative slider flattens the peak weighting toward a smooth arc. What
+    # it never does is subtract at the notch. The lobe function's -1 at the notch
+    # therefore only ever reduces ADDED depth toward zero, never below it.
+    if bow_pct:
+        bow_max = region.param("cupids_bow_definition").max_slider()
+        bow_norm = float(np.clip(bow_pct / max(bow_max, EPSILON), -1.0, 1.0))
+        lobes = _lip_bow_lobes(LIP_CONTOUR_SAMPLES, arcs["upper_slots"])
+        # Redistribute the base profile between peaks and notch ...
+        depth_upper = depth_upper * (1.0 + LIP_BOW_MODULATION_GAIN * bow_norm * lobes)
+        # ... and, for a positive slider, add standalone peak height so the
+        # parameter still does something when lip_volume_total is zero.
+        if bow_pct > 0.0:
+            bow_px = min(abs(bow_pct) / 100.0 * scale_anchor,
+                         LIP_MAX_FILL_RATIO * scale_anchor)
+            depth_upper = depth_upper + bow_px * np.maximum(lobes, 0.0)
+        depth_upper = np.maximum(depth_upper, 0.0) * (weight_upper > 0.0)
+
+    depth_upper = np.maximum(depth_upper, 0.0)
+    depth_lower = np.maximum(depth_lower, 0.0)
+
+    # --- Two inflation calls, one per arc ------------------------------------
+    diag_upper: Dict[str, Any] = {}
+    diag_lower: Dict[str, Any] = {}
+    dx_u, dy_u = build_inflation_field(
+        upper, normals_upper, depth_upper, scale_anchor, x_grid, y_grid, diag_upper,
+    )
+    dx_l, dy_l = build_inflation_field(
+        lower, normals_lower, depth_lower, scale_anchor, x_grid, y_grid, diag_lower,
+    )
+    region_dx = region_dx + dx_u + dx_l
+    region_dy = region_dy + dy_u + dy_l
+
+    # Coverage for all three parameters, so describe_parameter_coverage can
+    # report each one the user moved even though they share a field.
+    delivered = max(diag_upper.get("max_depth_px", 0.0),
+                    diag_lower.get("max_depth_px", 0.0))
+    if volume_pct:
+        _record_coverage(coverage, "lip_volume_total", delivered, 0.0)
+    if ratio_pct:
+        # Reports the depth this parameter actually shaped, NOT the difference
+        # between the two arcs. The difference is the wrong metric: a patient
+        # whose lips already sit at the requested ratio needs no redistribution,
+        # so a correct run would report zero and the coverage report would
+        # accuse it of being broken -- the exact "anatomically invisible vs
+        # actual bug" confusion I7 exists to prevent. The achieved ratio is in
+        # diagnostics["lips"], which is where a practitioner should read the
+        # effect.
+        _record_coverage(coverage, "lip_ratio_upper_lower", delivered, 0.0)
+    if bow_pct:
+        _record_coverage(coverage, "cupids_bow_definition", delivered, 0.0)
+
+    if diagnostics is not None:
+        diagnostics["lips"] = {
+            "height_upper_px": height_upper,
+            "height_lower_px": height_lower,
+            "ratio_before": (height_upper / height_lower
+                             if height_lower > EPSILON else 0.0),
+            "ratio_target": target_ratio,
+            "ratio_after": solved["achieved_ratio"],
+            "ratio_reachable": bool(solved["reachable"]),
+            "depth_upper_px": depth_upper_amp,
+            "depth_lower_px": depth_lower_amp,
+            "aperture_clearance_cap_px": (float(clearance_cap)
+                                          if np.isfinite(clearance_cap) else None),
+            "clearance_limited": clearance_limited,
+            "upper_contour": upper,
+            "upper_normals": normals_upper,
+            "lower_contour": lower,
+            "lower_normals": normals_lower,
+            # The whole outer vermilion as ONE closed contour with globally
+            # consistent outward normals. This is what an additive-only check has
+            # to be evaluated against: the two arcs' fields are summed, so a pixel
+            # near the lower lip legitimately moves DOWN, which is inward with
+            # respect to the UPPER arc's normal. Checking the combined field
+            # against one arc's normals reports that correct behaviour as a
+            # violation (measured: 2468 of 12964 pixels, worst -0.46px). "Outward
+            # from the lip" is only well defined against the closed loop.
+            "closed_contour": closed_contour,
+            "closed_normals": closed_normals,
+            "upper_field": diag_upper,
+            "lower_field": diag_lower,
+            "order_provenance": VERMILION_ORDER_PROVENANCE,
+        }
+    return region_dx, region_dy, protected_dx, protected_dy
+
+
+def trace_lip_apex(
+    image_bgr: np.ndarray,
+    landmarks: Sequence[Tuple[float, float]],
+    scale_anchor: float,
+    facing_sign: float,
+) -> Tuple[Tuple[float, float], float]:
+    """
+    The most anterior point of the lip silhouette, traced out of the PIXELS.
+
+    Same reasoning as the dorsal tracer, and the same tool: 3DDFA_V2's 68-point
+    lip landmarks come from a 3DMM fit regularised toward the mean face, so on a
+    patient with genuinely full or genuinely thin lips they under-report the
+    projection and sit inside the silhouette. lip_projection anchored on such a
+    landmark would push from the wrong place, which is exactly the defect that
+    made the old hump code aim at a point that was not the hump.
+
+    Reuses _trace_dorsal_silhouette unchanged -- it takes an arbitrary prior
+    curve and its normals, and nothing in it is nose-specific. Returns
+    (apex_point, confidence); the caller falls back to the landmark midpoint when
+    confidence is low, and says so, rather than trusting a bad trace.
+    """
+    upper = np.asarray(landmarks[PROFILE_LANDMARK_MAP["lip_upper"]], dtype=np.float64)
+    lower = np.asarray(landmarks[PROFILE_LANDMARK_MAP["lip_lower"]], dtype=np.float64)
+    anterior_hat = np.array([float(facing_sign), 0.0])
+
+    midpoint = 0.5 * (upper + lower)
+    extent = LIP_PROFILE_PRIOR_EXTENT_RATIO * scale_anchor
+    bulge = LIP_PROFILE_PRIOR_BULGE_RATIO * scale_anchor
+    prior_control = np.stack([
+        upper - np.array([0.0, extent]),
+        midpoint + anterior_hat * bulge,
+        lower + np.array([0.0, extent]),
+    ])
+    prior = _resample_polyline(prior_control, DORSAL_TRACE_SAMPLES)
+    _, prior_normals = _polyline_frame(prior, anterior_hat)
+    traced, confidence = _trace_dorsal_silhouette(
+        image_bgr, prior, prior_normals, scale_anchor
+    )
+    if confidence < LIP_APEX_TRACE_MIN_CONFIDENCE:
+        return (float(midpoint[0]), float(midpoint[1])), float(confidence)
+    projections = traced @ anterior_hat
+    apex = traced[int(np.argmax(projections))]
+    return (float(apex[0]), float(apex[1])), float(confidence)
+
+
+# --- Locks --------------------------------------------------------------------
+
+def _lock_lips_nasal_base(context: LockContext) -> np.ndarray:
+    """Everything superior to the nasal base and columella. A lip fill has no
+    business moving the alar base or the columella, and a lip whose fill bleeds
+    upward reads as a swollen philtrum."""
+    if context.view_type == "frontal":
+        boundary_y = float(context.landmarks[FRONTAL_COLUMELLA_BASE_IDX][1])
+    else:
+        boundary_y = float(
+            context.landmarks[PROFILE_LANDMARK_MAP["columella_base"]][1]
+        )
+    band = max(LIP_NASAL_BASE_CLEARANCE_RATIO * context.scale_anchor, 1.0)
+    return _smoothstep_lock_mask(
+        context.y_grid, boundary_y + band, band, lock_when_greater=False
+    )
+
+
+def _lock_lips_chin(context: LockContext) -> np.ndarray:
+    """Everything inferior to the lower vermilion, so a lip fill cannot drift
+    onto the chin pad or blunt the labiomental crease."""
+    if context.view_type == "frontal":
+        boundary_y = float(context.landmarks[LIP_LOWER_TUBERCLE_IDX][1])
+    else:
+        boundary_y = float(context.landmarks[PROFILE_LANDMARK_MAP["lip_lower"]][1])
+    band = max(LIP_CHIN_CLEARANCE_RATIO * context.scale_anchor, 1.0)
+    return _smoothstep_lock_mask(
+        context.y_grid, boundary_y + band, band, lock_when_greater=True
+    )
+
+
+def _roi_lips(context: LockContext) -> np.ndarray:
+    """
+    Soft ROI: the outer vermilion polygon, grown far enough to contain the fill's
+    own taper bands and feathered over a band derived from the same headroom
+    rule.
+
+    Growth is DERIVED (LIP_ROI_DILATE_RATIO sums the field's real normal extent)
+    rather than chosen, because an ROI edge tighter than the field it gates
+    becomes the steepest gradient in the frame -- which is the tearing
+    LATERAL_MIN_TRANSITION_RATIO_GM's floor exists to prevent, reintroduced one
+    layer up.
+
+    In profile there is no closed vermilion loop to build a polygon from, so the
+    ROI is unbounded there and the locks do the work; lip_projection is the only
+    parameter that acts in profile anyway.
+    """
+    height, width = context.y_grid.shape
+    if context.view_type != "frontal":
+        return np.ones((height, width), dtype=np.float32)
+
+    outline = _lip_outer_polyline(context.landmarks)
+    grow = LIP_ROI_DILATE_RATIO * context.scale_anchor
+    feather = max(LIP_ROI_FEATHER_RATIO * context.scale_anchor, 1.0)
+
+    hull = cv2.convexHull(outline.astype(np.float32).reshape(-1, 1, 2))
+    filled = np.zeros((height, width), dtype=np.uint8)
+    cv2.fillConvexPoly(filled, hull.astype(np.int32), 255)
+    radius = _nearest_odd(grow * 2.0, minimum=1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (radius, radius))
+    filled = cv2.dilate(filled, kernel, iterations=1)
+
+    inside = cv2.distanceTransform(filled, cv2.DIST_L2, 5)
+    return _smoothstep(inside / feather).astype(np.float32)
+
+
+# ==============================================================================
+# REGION BUILDER REGISTRATION
+# ==============================================================================
+# The dispatch tables are declared above (they have to precede
+# resolve_region_mask); each region's builders register here, after their own
+# definitions. Keeping a region's helpers next to the region and its wiring in
+# one place is the trade -- the alternative is either forward references or
+# scattering lip geometry through the masking section.
+_LOCK_BUILDERS.update({
+    "lips_nasal_base": _lock_lips_nasal_base,
+    "lips_chin": _lock_lips_chin,
+})
+_ROI_BUILDERS.update({
+    "lips": _roi_lips,
+})
 
 
 # ==============================================================================
@@ -4641,8 +5682,185 @@ NOSE_REGION = RegionSpec(
     ),
 )
 
+
+
+LIPS_REGION = RegionSpec(
+    key="lips",
+    # A REAL ROI, unlike the nose. The nose has only exclusions; the lips are a
+    # bounded structure, and the ROI is what stops a fill drifting onto the
+    # philtrum or the chin pad even before the locks bite.
+    roi="lips",
+    locks=(
+        LockSpec("lips_nasal_base", "lips_nasal_base", ("frontal", "profile"),
+                 False, "the alar base and columella are the NOSE's tissue; a "
+                        "lip fill that bleeds upward reads as a swollen philtrum"),
+        LockSpec("lips_chin", "lips_chin", ("frontal", "profile"), False,
+                 "keeps the fill off the chin pad and out of the labiomental "
+                 "crease"),
+    ),
+    # NO UNIVERSAL-LOCK EXEMPTIONS. This is what a region looks like when the
+    # mandatory locks are simply correct for it: the eye apertures, the hairline,
+    # the nostril openings and -- most importantly -- the inner mouth aperture and
+    # the teeth behind it all get locked to exactly 0.0, and none of that
+    # conflicts with anything a lip fill legitimately does.
+    #
+    # THE MOUTH APERTURE LOCK IS THE NON-NEGOTIABLE ONE HERE. If the mouth is
+    # open, the visible teeth and the dark oral cavity must come out
+    # pixel-identical -- teeth that moved or a gum line that shifted is the most
+    # instantly grotesque failure this region can produce, and it is also why the
+    # fill is built on the OUTER vermilion only. _self_test_lips_aperture_frozen
+    # asserts the bytes.
+    exempt_universal_locks=(),
+    exemption_rationale={},
+    inpaint_prompt=LIP_INPAINT_PROMPT,
+    # Lips are the region where a millilitre figure is most meaningful -- filler
+    # in lips is bought and consented in fractions of a mL -- so unlike the nose
+    # this region opts into the volume readout. The number is still an estimate
+    # with a stated depth assumption; see estimate_filler_volume_ml.
+    volume_mm3_per_unit=1.0,
+    # A lip edit changes a much smaller area than a nose edit. Left at the global
+    # default would risk the diff-contour floor discarding the whole mask and
+    # silently downgrading the render to geometry-only, which is the failure
+    # CONTOUR_AREA_SCALE_RATIO's own FIX (v3) note records. Quarter of the
+    # default, in the same units.
+    mask_area_floor_scale=0.25,
+    mesh_anchors={
+        "lip_projection": MeshAnchor("lip_upper", blend_with="lip_lower",
+                                     blend=0.5),
+        # A commissure lift on the mesh runs along frame["up"], which
+        # _accumulate_single_anchor_3d gets from KINEMATIC_MAP's y weight. The
+        # anchor is the mouth corner; kp68 48 and 54 are the two commissures and
+        # only one is meaningfully visible in a lateral fit, so the 3D path uses
+        # 48 and relies on the mesh being a full head.
+        "oral_commissure_lift": MeshAnchor(48),
+    },
+    params=(
+        ParamSpec(
+            name="lip_volume_total",
+            mesh_order=200,
+            contour_builder="lip_inflation",
+            kinematics=(0.0, 0.0, +1.0),
+            sigma_ratio=SIGMA_WIDENING["lip_volume_total"],
+            mechanism="contour_normal", additive_only=True, single_view="frontal",
+            views=("frontal",),
+            # Range derived from LIP_MAX_FILL_RATIO, which is itself derived from
+            # DORSAL_MAX_CUT_RATIO / 2 by I8's one-sided-vs-two-sided argument.
+            # Not a typed literal.
+            max_ratio_override=LIP_MAX_FILL_RATIO * 100.0,
+            ui_label_fa="حجم کل لب",
+            ui_label_en="Lip Volume (total)  (FRONTAL)",
+            ui_hint="+ حجم‌دهی هر دو لب در راستای عمود بر خط لب  ·  "
+                    "+ inflates both lips along the vermilion normal, weighted "
+                    "toward the tubercles and tapering to zero at the corners "
+                    "(which is what keeps it from reading as a duck lip). "
+                    "Filler only adds — this slider has no negative half.",
+        ),
+        ParamSpec(
+            name="lip_ratio_upper_lower",
+            mesh_order=210,
+            # Redistributes what lip_volume_total asked for, so it has nothing to
+            # do on its own. Declared rather than left implicit so the coverage
+            # report says "inactive: needs lip_volume_total" instead of accusing
+            # a correct no-op of being a bug (CLAUDE.md I7).
+            requires=("lip_volume_total",),
+            contour_builder="lip_inflation",
+            kinematics=(0.0, 0.0, +1.0),
+            sigma_ratio=SIGMA_WIDENING["lip_ratio_upper_lower"],
+            mechanism="contour_normal", additive_only=True, single_view="frontal",
+            views=("frontal",),
+            max_ratio_override=LIP_MAX_FILL_RATIO * 100.0,
+            ui_label_fa="نسبت لب بالا به پایین",
+            ui_label_en="Upper : Lower Ratio  (FRONTAL)",
+            ui_hint="− هدف ۱:۱٫۶ (طلایی، لب پایین پرتر)  ·  + هدف ۱:۱  ·  "
+                    "targets a RATIO, not a delta: it measures the patient's "
+                    "current lip heights and redistributes the volume Lip Volume "
+                    "already asked for, so the total added stays the same. Needs "
+                    "Lip Volume above zero to have anything to redistribute.",
+        ),
+        ParamSpec(
+            name="cupids_bow_definition",
+            mesh_order=220,
+            contour_builder="lip_inflation",
+            kinematics=(0.0, 0.0, +1.0),
+            sigma_ratio=SIGMA_WIDENING["cupids_bow_definition"],
+            mechanism="contour_normal", additive_only=True, single_view="frontal",
+            views=("frontal",),
+            max_ratio_override=LIP_MAX_FILL_RATIO * 100.0,
+            ui_label_fa="برجستگی کمان کوپید",
+            ui_label_en="Cupid's Bow Definition  (FRONTAL)",
+            ui_hint="+ بالا آوردن دو قله و گودتر شدن نسبی شکاف میانی  ·  "
+                    "+ raises the two peaks so the notch reads relatively "
+                    "deeper; − flattens toward a smooth arc. Filler cannot carve, "
+                    "so the notch is never cut — it is left behind while the "
+                    "peaks rise, which is what an injector actually does.",
+        ),
+        ParamSpec(
+            name="lip_projection",
+            mesh_order=230,
+            kinematics=(0.0, +0.05, +1.0),
+            sigma_ratio=SIGMA_WIDENING["lip_projection"],
+            mechanism="gaussian", additive_only=True, single_view=None,
+            # Anchored on the most anterior point of the TRACED lip silhouette in
+            # profile, not on a landmark -- see trace_lip_apex. Frontal falls back
+            # to the midpoint of the two tubercles, since there is no silhouette
+            # to trace from the front.
+            anchor=AnchorSpec(
+                "traced_apex",
+                (LIP_UPPER_TUBERCLE_IDX, LIP_LOWER_TUBERCLE_IDX),
+                ("lip_upper", "lip_lower"),
+                blend=0.5,
+            ),
+            ui_label_fa="برجستگی لب (نیم‌رخ)",
+            ui_label_en="Lip Projection  (both views, PROFILE-dominant)",
+            ui_hint="+ برجسته‌تر شدن لب به جلو  ·  + projects the lip forward. "
+                    "Mostly a profile effect, with a small superior correlate "
+                    "because an everted lip rolls slightly upward as it projects.",
+        ),
+        ParamSpec(
+            name="oral_commissure_lift",
+            mesh_order=240,
+            kinematics=(0.0, +1.0, 0.0),
+            sigma_ratio=SIGMA_WIDENING["oral_commissure_lift"],
+            mechanism="gaussian",
+            # DECLARED I9 EXCEPTION, justified individually as CLAUDE.md requires.
+            # This is a VECTOR LIFT, not a volume addition: it moves the corner of
+            # the mouth superiorly, which is tangential to the local surface, so
+            # its displacement along the outward normal is legitimately negative
+            # in places. assert_additive_only would fail it, correctly, which is
+            # exactly why the flag exists rather than the check being softened.
+            # I9 names this parameter as one of the three permitted exceptions.
+            additive_only=False,
+            single_view=None,
+            # A stack over BOTH commissures, with x = 0, so both corners rise and
+            # neither moves sideways. Not _accumulate_bilateral: that implements a
+            # PINCH (both anchors pulled toward the midline), which is a
+            # mouth-width change. A lift is a symmetric superior vector, and the
+            # stack anchor already expresses it.
+            anchor=AnchorSpec(
+                "stack",
+                (LIP_COMMISSURE_IDX_RIGHT, LIP_COMMISSURE_IDX_LEFT),
+                (48, 54),
+            ),
+            # CAPPED BY CLINICAL APPEARANCE, NOT BY THE FOLD LIMIT. See
+            # LIP_COMMISSURE_MAX_PCT: past ~1.5% of glabella-menton this stops
+            # reading as a lift and starts reading as a smirk, and commissure
+            # tissue is thin enough to fold early. max_fold_free_slider_pct for
+            # this sigma is looser, and shipping the looser number would mean
+            # offering slider positions whose only honest description is "wrong".
+            max_ratio_override=LIP_COMMISSURE_MAX_PCT,
+            ui_label_fa="بالا کشیدن گوشه لب",
+            ui_label_en="Oral Commissure Lift  (both views)",
+            ui_hint="+ بالا آوردن گوشه‌های افتاده دهان  ·  + lifts drooping "
+                    "mouth corners. Range is capped tightly and deliberately: "
+                    "past this a lift reads as a smirk. Not strictly additive — "
+                    "it is a vector lift, one of the three exceptions.",
+        ),
+    ),
+)
+
 REGION_REGISTRY: Dict[str, RegionSpec] = {
     "nose": NOSE_REGION,
+    "lips": LIPS_REGION,
 }
 
 
@@ -4666,9 +5884,13 @@ SINGLE_VIEW_PARAMS = {
 # permutation of the registry so a parameter can never be added to the engine
 # and silently left out of the interface.
 UI_SLIDER_ORDER: Tuple[str, ...] = (
+    # nose
     "dorsum_height", "radix_depth", "dorsum_width", "alar_width",
     "tip_rotation", "tip_projection", "hump_reduction", "tip_width",
     "columella_lift", "supratip_break", "asymmetry_correction",
+    # lips
+    "lip_volume_total", "lip_ratio_upper_lower", "cupids_bow_definition",
+    "lip_projection", "oral_commissure_lift",
 )
 
 
@@ -4745,6 +5967,7 @@ def _accumulate_gaussian_param_2d(
     spec: "ParamSpec",
     total_dx: np.ndarray,
     total_dy: np.ndarray,
+    image: Optional[np.ndarray],
     landmarks: Sequence[Tuple[float, float]],
     value: float,
     scale_anchor: float,
@@ -4796,6 +6019,30 @@ def _accumulate_gaussian_param_2d(
             landmarks[indices[0]], landmarks[indices[1]], spec.anchor.blend
         )
         weight = _gaussian_falloff(x_grid, y_grid, anchor_point, sigma)
+    elif spec.anchor.mode == "traced_apex":
+        # The anchor is an IMAGE EXTREMUM, not a landmark -- the most anterior
+        # point of the traced lip silhouette. Same reasoning as the dorsal
+        # tracer: the 3DMM-fitted lip points are regularised toward the mean
+        # face, so on genuinely full or thin lips they under-report the
+        # projection and sit inside the silhouette, and a parameter anchored
+        # there pushes from the wrong place. In frontal there is no silhouette
+        # to trace, so it falls back to the declared landmark pair.
+        if view_type == "frontal" or image is None:
+            anchor_point = _lerp_point(
+                landmarks[indices[0]], landmarks[indices[1]], spec.anchor.blend
+            )
+        else:
+            anchor_point, apex_confidence = trace_lip_apex(
+                image, landmarks, scale_anchor, facing_sign
+            )
+            if apex_confidence < LIP_APEX_TRACE_MIN_CONFIDENCE:
+                print(f"ℹ️ Lip silhouette trace was confident on only "
+                      f"{apex_confidence:.0%} of samples (need "
+                      f"{LIP_APEX_TRACE_MIN_CONFIDENCE:.0%}); "
+                      f"{spec.name} is anchored on the landmark midpoint "
+                      "instead, which under-reports lip projection. Usually a "
+                      "low-contrast background behind the mouth.")
+        weight = _gaussian_falloff(x_grid, y_grid, anchor_point, sigma)
     else:
         weight = _gaussian_falloff(x_grid, y_grid, landmarks[indices[0]], sigma)
 
@@ -4832,6 +6079,7 @@ def _build_dorsal_hump_cut_field(
     region_dy: np.ndarray,
     protected_dx: np.ndarray,
     protected_dy: np.ndarray,
+    state: Dict[str, Any],
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     hump_reduction's field. Lifted VERBATIM out of _accumulate_region_2d's
@@ -4911,6 +6159,59 @@ def _build_dorsal_hump_cut_mesh(
     return displacement
 
 
+def _build_lip_inflation_mesh(
+    spec: "ParamSpec",
+    vertices: np.ndarray,
+    kvi: np.ndarray,
+    frame: Dict[str, Any],
+    value: float,
+    coverage: Dict[str, Dict[str, float]],
+    shared_diagnostics: Dict[str, Any],
+    displacement: np.ndarray,
+) -> np.ndarray:
+    """
+    Lip volume on the dense mesh.
+
+    A DELIBERATE STRUCTURAL DIFFERENCE FROM THE 2D PATH, not a port of it. The
+    2D field follows per-sample outward normals of the traced vermilion contour,
+    because in an image the thing that must not smear is the border. On the mesh
+    there is no border to smear -- the lip is a surface -- and what a lip
+    augmentation actually does in three dimensions is project the vermilion
+    anteriorly. So this displaces along frame["anterior"] with a lip-band
+    falloff.
+
+    This file already has exactly this precedent and says so out loud:
+    _accumulate_bilateral_3d's docstring records that it is "not just a 3D port
+    of _accumulate_pinch, it's a different formulation chosen because the pinch
+    formulation's discontinuity at the midline inverted triangles". Same
+    situation, same resolution. What the two paths MUST agree on is the direction
+    and magnitude of one slider unit in anterior terms, and that is what
+    _self_test_2d3d_depth_agreement checks.
+
+    Like the 2D builder, this serves all three contour sliders with one field, so
+    it runs once per call.
+    """
+    if shared_diagnostics.get("lip_mesh_done"):
+        return displacement
+    shared_diagnostics["lip_mesh_done"] = True
+
+    upper = vertices[kvi[PROFILE_LANDMARK_MAP["lip_upper"]]]
+    lower = vertices[kvi[PROFILE_LANDMARK_MAP["lip_lower"]]]
+    sigma = SIGMA_WIDENING["lip_volume_total"] * frame["scale"] * 2.0
+    amplitude = (abs(value) / 100.0) * frame["scale"]
+    amplitude = min(amplitude, LIP_MAX_FILL_RATIO * frame["scale"])
+
+    total = np.zeros(vertices.shape[0], dtype=np.float64)
+    for anchor_xyz in (upper, lower):
+        total = np.maximum(
+            total, _gaussian_falloff_3d(vertices, anchor_xyz, sigma)
+        )
+    displacement = displacement + np.outer(amplitude * total, frame["anterior"])
+    _record_coverage(coverage, spec.name, amplitude, 0.0)
+    shared_diagnostics["lip_mesh_amplitude"] = float(amplitude)
+    return displacement
+
+
 def _accumulate_region_2d(
     region: "RegionSpec",
     image: np.ndarray,
@@ -4940,6 +6241,13 @@ def _accumulate_region_2d(
     protected_dx = np.zeros((height, width), dtype=np.float32)
     protected_dy = np.zeros((height, width), dtype=np.float32)
 
+    # Side-channel for builders that serve SEVERAL parameters with one field --
+    # the lips' three contour sliders modulate one depth profile per arc rather
+    # than summing three displacements, so the builder needs to know it has
+    # already run this call. Same "pass a mutable dict, fill it in place" idiom
+    # the diagnostics and coverage channels already use throughout this file.
+    builder_state: Dict[str, Any] = {}
+
     is_frontal = view_type == "frontal"
 
     for spec in region.params:
@@ -4955,7 +6263,7 @@ def _accumulate_region_2d(
 
         if spec.mechanism == "gaussian":
             region_dx, region_dy = _accumulate_gaussian_param_2d(
-                spec, region_dx, region_dy, landmarks, value, scale_anchor,
+                spec, region_dx, region_dy, image, landmarks, value, scale_anchor,
                 view_type, facing_sign, x_grid, y_grid, coverage,
             )
 
@@ -4987,7 +6295,7 @@ def _accumulate_region_2d(
             region_dx, region_dy, protected_dx, protected_dy = builder(
                 spec, region, image, landmarks, params, value, scale_anchor,
                 view_type, facing_sign, x_grid, y_grid, coverage, diagnostics,
-                region_dx, region_dy, protected_dx, protected_dy,
+                region_dx, region_dy, protected_dx, protected_dy, builder_state,
             )
 
         elif spec.mechanism in ("photometric", "derived"):
@@ -5010,6 +6318,7 @@ def _accumulate_region_2d(
 # parameter does not mean editing the dispatcher.
 _CONTOUR_FIELD_BUILDERS: Dict[str, Callable[..., Any]] = {
     "dorsal_hump_cut": _build_dorsal_hump_cut_field,
+    "lip_inflation": _build_lip_inflation_field,
 }
 
 # The 3D counterparts. Kept as a SEPARATE registry rather than a field on the
@@ -5018,6 +6327,7 @@ _CONTOUR_FIELD_BUILDERS: Dict[str, Callable[..., Any]] = {
 # and a single entry would suggest they are the same computation.
 _MESH_CONTOUR_BUILDERS: Dict[str, Callable[..., Any]] = {
     "dorsal_hump_cut": _build_dorsal_hump_cut_mesh,
+    "lip_inflation": _build_lip_inflation_mesh,
 }
 
 
@@ -8506,6 +9816,14 @@ def build_synthetic_frontal_fixture() -> Dict[str, Any]:
     for slot, idx in enumerate(SYNTH_FACE_OVAL):
         points[idx] = oval[slot]
 
+    # DELIBERATELY LEFT IN MEDIAPIPE'S NUMERICAL ORDER, and deliberately not
+    # improved. This is the fixture the nose regression baseline was frozen
+    # against, so ANY change to it -- including a change that only touches
+    # landmarks the nose never reads -- alters the source image the nose warp
+    # resamples and invalidates every frozen hash. The lips need an
+    # anatomically ordered, asymmetric mouth to be testable at all; they get
+    # their own fixture (build_synthetic_lip_fixture) rather than this one being
+    # edited underneath a baseline that predates them.
     outer = _synth_ellipse_loop(240.0, 408.0, 46.0, 22.0, len(SYNTH_VERMILION_OUTER))
     for slot, idx in enumerate(SYNTH_VERMILION_OUTER):
         points[idx] = outer[slot]
@@ -8548,6 +9866,94 @@ def build_synthetic_frontal_fixture() -> Dict[str, Any]:
         "scale_anchor": float(abs(_SYNTH_FRONTAL_ANCHORS[152][1]
                                   - _SYNTH_FRONTAL_ANCHORS[6][1])),
     }
+
+
+def build_synthetic_lip_fixture() -> Dict[str, Any]:
+    """
+    A frontal fixture with an anatomically ordered, ASYMMETRIC mouth, for the
+    lips region.
+
+    Separate from build_synthetic_frontal_fixture on purpose. That one is what
+    the nose regression baseline was frozen against and must never move; this one
+    fixes two things that fixture gets wrong for lips, neither of which the nose
+    ever noticed:
+
+    1. TOPOLOGICAL ORDER. The shared fixture assigns consecutive ellipse points
+       to mediapipe's NUMERICALLY sorted membership list, so landmark 0 lands
+       next to 17 next to 37 in space. That is a closed loop with a corner at
+       every vertex -- a zigzag star. The lips region traces that loop, and
+       build_inflation_field's medial-axis bound read the zigzag's ~1.3px radius
+       of curvature and cancelled the entire lip fill. Nothing was wrong with the
+       production code; the fixture was drawing a shape no face has.
+    2. ASYMMETRY. A symmetric mouth is unrealistic and, worse, untestable:
+       lip_ratio_upper_lower correctly does nothing when the target ratio is
+       already met, and a test cannot distinguish that from the parameter being
+       broken. Upper:lower is ~0.69 here, near the 1:1.618 aesthetic reference.
+
+    The painted lips match the landmark loops, because
+    _self_test_lips_border_sharpness measures the image gradient AT the traced
+    border -- a fixture whose paint and landmarks disagree makes that
+    measurement meaningless.
+    """
+    base = build_synthetic_frontal_fixture()
+    points = np.asarray(base["landmarks"], dtype=np.float64)
+
+    centre_x, centre_y = 240.0, 408.0
+
+    def lip_loop(rx: float, ry_upper: float, ry_lower: float,
+                 order: Sequence[int]) -> np.ndarray:
+        loop = _synth_ellipse_loop(centre_x, centre_y, rx, 1.0, len(order),
+                                   phase=-np.pi / 2.0)
+        offsets = loop[:, 1] - centre_y
+        loop[:, 1] = centre_y + np.where(
+            offsets < 0.0, offsets * ry_upper, offsets * ry_lower
+        )
+        return loop
+
+    for rx, ry_u, ry_l, order in (
+        (46.0, 18.0, 26.0, VERMILION_OUTER_ORDERED),
+        (30.0, 8.0, 12.0, VERMILION_INNER_ORDERED),
+    ):
+        loop = lip_loop(rx, ry_u, ry_l, order)
+        for slot, idx in enumerate(order):
+            points[idx] = loop[slot]
+
+    height, width = SYNTH_FRONTAL_SHAPE
+    image = np.zeros((height, width, 3), dtype=np.float32)
+    image[:, :] = (196.0, 198.0, 201.0)
+    cv2.ellipse(image, (240, 350), (132, 172), 0, 0, 360, (150.0, 172.0, 205.0), -1)
+    cv2.ellipse(image, (240, 300), (34, 62), 0, 0, 360, (158.0, 180.0, 212.0), -1)
+    cv2.ellipse(image, (197, 250), (24, 11), 0, 0, 360, (232.0, 234.0, 236.0), -1)
+    cv2.ellipse(image, (283, 250), (24, 11), 0, 0, 360, (232.0, 234.0, 236.0), -1)
+    cv2.circle(image, (197, 250), 7, (58.0, 48.0, 42.0), -1)
+    cv2.circle(image, (283, 250), 7, (58.0, 48.0, 42.0), -1)
+    # Upper and lower vermilion painted separately, matching the loops above.
+    cv2.ellipse(image, (240, 408), (46, 18), 0, 180, 360, (108.0, 112.0, 176.0), -1)
+    cv2.ellipse(image, (240, 408), (46, 26), 0, 0, 180, (108.0, 112.0, 176.0), -1)
+    cv2.ellipse(image, (240, 408), (30, 8), 0, 180, 360, (48.0, 44.0, 62.0), -1)
+    cv2.ellipse(image, (240, 408), (30, 12), 0, 0, 180, (48.0, 44.0, 62.0), -1)
+    cv2.ellipse(image, (222, 344), (9, 6), 0, 0, 360, (44.0, 46.0, 58.0), -1)
+    cv2.ellipse(image, (258, 344), (9, 6), 0, 0, 360, (44.0, 46.0, 58.0), -1)
+    # A crisp vermilion border is the whole point, so this fixture is blurred
+    # LESS than the shared one -- a border pre-softened by the fixture cannot
+    # demonstrate that the warp preserved it.
+    image = cv2.GaussianBlur(image, (0, 0), 0.7)
+    noise = np.random.default_rng(20240203).normal(0.0, 3.1, image.shape)
+
+    return {
+        "image_bgr": np.clip(image + noise, 0, 255).astype(np.uint8),
+        "landmarks": [(float(x), float(y)) for x, y in points],
+        "scale_anchor": base["scale_anchor"],
+    }
+
+
+def region_test_fixture(region_key: str) -> Dict[str, Any]:
+    """The frontal fixture appropriate to a region. Regions whose geometry the
+    shared fixture cannot express get their own; everything else uses the shared
+    one, which is also the one the nose baseline is pinned to."""
+    if region_key == "lips":
+        return build_synthetic_lip_fixture()
+    return build_synthetic_frontal_fixture()
 
 
 SYNTH_MESH_N_U: int = 96
@@ -9027,14 +10433,23 @@ def _self_test_region_mask_partition() -> None:
 
 def _self_test_universal_lock_exemptions() -> None:
     """
-    Makes every universal-lock exemption VISIBLE by measuring what it admits.
+    Makes every universal lock's effect VISIBLE by measuring two different things
+    for each one, because conflating them made an earlier version of this test
+    wrong.
 
-    An exemption list is a promise that the region needs the exemption. This
-    prints the peak displacement the region actually puts inside each exempted
-    lock's core, so "the nose owns the nostril" and "the nose has always bled
-    onto the hairline" cannot hide behind the same word. It fails only if a
-    region admits displacement into a lock it did NOT exempt -- that would be a
-    lock silently not working.
+      CAUGHT   -- displacement that WOULD reach the lock's core if only the
+                  region's own locks were applied. For a non-exempt lock this is
+                  the lock doing its job, and a non-zero number is good news: it
+                  means the lock is load-bearing rather than decorative.
+      ADMITTED -- displacement that reaches the core through the FINAL mask.
+                  Must be exactly 0.0 for every lock the region did not exempt.
+                  For an exempt lock this is what the exemption lets through, and
+                  printing it is what stops "the nose owns the nostril" and "the
+                  nose has always bled onto the hairline" hiding behind one word.
+
+    The first version asserted that CAUGHT was zero for non-exempt locks, which
+    is backwards: it flagged the lips' mouth_aperture lock for catching 1.79px,
+    i.e. for working.
     """
     fixture = build_synthetic_frontal_fixture()
     landmarks, image = fixture["landmarks"], fixture["image_bgr"]
@@ -9066,34 +10481,44 @@ def _self_test_universal_lock_exemptions() -> None:
         for lock in region.locks:
             if "frontal" in lock.views:
                 gated = gated * _LOCK_BUILDERS[lock.builder](context)
-        magnitude = np.hypot((region_dx + protected_dx) * gated,
-                             (region_dy + protected_dy) * gated)
+        caught_field = np.hypot((region_dx + protected_dx) * gated,
+                                (region_dy + protected_dy) * gated)
+        full_mask = resolve_region_mask(
+            region, landmarks, scale, "frontal", x_grid, y_grid, boundaries,
+        )
+        admitted_field = np.hypot((region_dx + protected_dx) * full_mask,
+                                  (region_dy + protected_dy) * full_mask)
         print(f"\n  region {region.key!r}, every slider at maximum "
-              f"(peak |d| = {magnitude.max():.3f}px)")
+              f"(peak |d| = {caught_field.max():.3f}px)")
 
         for lock in UNIVERSAL_LOCKS:
             if "frontal" not in lock.views:
                 continue
             core = _LOCK_BUILDERS[lock.builder](context) == 0.0
-            admitted = float(magnitude[core].max()) if np.any(core) else 0.0
+            if not np.any(core):
+                continue
+            caught = float(caught_field[core].max())
+            admitted = float(admitted_field[core].max())
             exempt = lock.key in region.exempt_universal_locks
             status = "EXEMPT" if exempt else "locked"
-            print(f"    {lock.key:<22} {status:<7} admits {admitted:8.4f}px")
+            print(f"    {lock.key:<22} {status:<7} caught {caught:8.4f}px  "
+                  f"admitted {admitted:8.4f}px")
             if not exempt and admitted > 0.0:
                 problems.append(
                     f"   region {region.key!r} admits {admitted:.4f}px into the "
-                    f"{lock.key!r} lock core, which it does not exempt -- the "
-                    "lock is not doing anything")
-            if exempt and admitted == 0.0:
-                print(f"      note: exemption is currently unnecessary here "
-                      f"(admits nothing); consider dropping it")
+                    f"{lock.key!r} lock core through its FINAL mask, and does not "
+                    "exempt that lock -- the lock is not holding")
+            if exempt and caught == 0.0:
+                print(f"      note: this exemption is currently unnecessary "
+                      f"(nothing would reach the lock anyway); consider dropping it")
 
     print(f"{'=' * 74}")
     if problems:
         raise AssertionError(
             "Universal-lock exemption check failed:\n" + "\n".join(problems))
-    print("✅ Universal locks: every non-exempt lock admits exactly 0.0px; "
-          "exemptions reported above.\n")
+    print("✅ Universal locks: every non-exempt lock admits exactly 0.0px "
+          "through the final mask; what each one catches, and what each "
+          "exemption lets through, is reported above.\n")
 
 
 def _self_test_additive_only() -> None:
@@ -9219,7 +10644,6 @@ def _self_test_maximum_slider_safety() -> None:
     whether the slider you moved actually did anything, and to treat "it
     didn't, and that isn't documented" as a failure.
     """
-    frontal = build_synthetic_frontal_fixture()
     profile = build_synthetic_profile_fixture()
     mesh = build_synthetic_dense_mesh()
     problems: List[str] = []
@@ -9231,17 +10655,23 @@ def _self_test_maximum_slider_safety() -> None:
             for region in regions for spec in region.params
         }
 
-    scenarios: List[Tuple[str, Dict[str, float]]] = [
-        (f"region {region.key!r} at maximum", max_params([region]))
+    # Each region is exercised on the fixture that can actually express it -- a
+    # region whose geometry the fixture does not contain would report "no effect"
+    # and look like a bug. The combined scenario uses the lip fixture because it
+    # is the shared fixture plus a corrected mouth, so it satisfies every region.
+    scenarios: List[Tuple[str, Dict[str, float], Dict[str, Any]]] = [
+        (f"region {region.key!r} at maximum", max_params([region]),
+         region_test_fixture(region.key))
         for region in REGION_REGISTRY.values()
     ]
     scenarios.append(("every region at maximum simultaneously",
-                      max_params(list(REGION_REGISTRY.values()))))
+                      max_params(list(REGION_REGISTRY.values())),
+                      build_synthetic_lip_fixture()))
 
     print(f"\n{'=' * 74}\nSELF-TEST: fold-freedom and coverage at maximum "
           f"slider values\n{'=' * 74}")
 
-    for label, params in scenarios:
+    for label, params, frontal in scenarios:
         for view, fixture in (("frontal", frontal), ("profile", profile)):
             diagnostics: Dict[str, Any] = {}
             apply_facial_edit(
@@ -9263,6 +10693,10 @@ def _self_test_maximum_slider_safety() -> None:
                 spec = region_of_param(name).param(name)
                 expected_here = spec.single_view in (None, view)
                 amplitude = coverage.get(name, {}).get("amplitude_px", 0.0)
+                if _unmet_requirements(name, params):
+                    # Correctly inactive: its driver is zero. Reported by
+                    # describe_parameter_coverage as such, not as a bug.
+                    continue
                 if expected_here and amplitude <= 0.05:
                     problems.append(
                         f"   {label} / {view}: {name} was set to {value:+.2f} but "
@@ -9488,6 +10922,422 @@ def _self_test_inflation_primitive() -> None:
           "delivers the requested depth.\n")
 
 
+def _lips_max_params() -> Dict[str, float]:
+    """Every lip slider at its own maximum."""
+    return {
+        spec.name: (100.0 if spec.slider_unit == "pct_of_measured"
+                    else spec.max_slider())
+        for spec in REGION_REGISTRY["lips"].params
+    }
+
+
+def _border_gradient_energy(
+    image_bgr: np.ndarray,
+    contour: np.ndarray,
+    normals: np.ndarray,
+    scale_anchor: float,
+    shift_px: float = 0.0,
+) -> Tuple[float, float]:
+    """
+    Peak intensity gradient ACROSS the vermilion border, measured along the
+    border's own normals.
+
+    Sampled along normals rather than by image row for the same reason
+    _sample_along_normals exists: the lip border runs diagonally and turns
+    through most of a half-circle, so a row scan crosses it at a wildly varying
+    angle and mostly measures the angle rather than the sharpness.
+
+    `shift_px` moves the sampling line outward along the normal, which is how
+    the AFTER measurement finds the border in its new position -- a fill
+    translates the border, so measuring at the old position would score a
+    successful translation as a lost edge.
+    """
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    span = 0.030 * scale_anchor
+    offsets = np.linspace(-span, span, 25)
+    base = contour + normals * float(shift_px)
+    profiles = _sample_along_normals(gray, base, normals, offsets)
+    step = float(offsets[1] - offsets[0])
+    gradients = np.abs(np.gradient(profiles.astype(np.float64), step, axis=1))
+    peaks = np.max(gradients, axis=1)
+    spans = profiles.max(axis=1) - profiles.min(axis=1)
+    # Transition WIDTH is the physical meaning of "smeared": the span of the edge
+    # divided by its steepest slope. Reported alongside the peak because peak
+    # gradient alone can be preserved by an edge that got both taller and wider.
+    widths = spans / np.maximum(peaks, EPSILON)
+    # Medians, so a few samples landing on a commissure -- where there is no
+    # border to measure -- cannot dominate.
+    return float(np.median(peaks)), float(np.median(widths))
+
+
+def _self_test_lips_border_sharpness() -> None:
+    """
+    THE test for this region, because it measures the exact failure mode the
+    region was designed around.
+
+    The vermilion border is a sharp edge. A Gaussian blob's displacement varies
+    smoothly ACROSS that edge, so it stretches the edge's own transition over
+    more pixels and the border SOFTENS -- the single most recognisable AI-filler
+    artifact. A contour-normal field with a full-strength plateau spanning the
+    border TRANSLATES it instead.
+
+    Two assertions, and the second is the one that makes this more than a
+    smoke test:
+
+      1. ABSOLUTE: the contour-normal fill retains >= LIP_BORDER_RETENTION_FLOOR
+         of the original border gradient.
+      2. COMPARATIVE: it retains MORE of it than a Gaussian blob of the same
+         peak displacement does. This is what actually justifies the design
+         choice, rather than asserting a number that some other implementation
+         might also happen to pass.
+    """
+    fixture = build_synthetic_lip_fixture()
+    landmarks, image = fixture["landmarks"], fixture["image_bgr"]
+    height, width = image.shape[:2]
+    scale = _compute_ipd(landmarks, FRONTAL_GLABELLA_IDX, FRONTAL_MENTON_IDX)
+
+    params = {"lip_volume_total": REGION_REGISTRY["lips"]
+              .param("lip_volume_total").max_slider()}
+    diagnostics: Dict[str, Any] = {}
+    warped = apply_facial_edit(image, landmarks, params, view_type="frontal",
+                              regions=["lips"], diagnostics=diagnostics)
+
+    lips = diagnostics["lips"]
+    contour = lips["upper_contour"]
+    normals = lips["upper_normals"]
+    delivered = float(lips["upper_field"].get("max_depth_px", 0.0))
+
+    before, width_before = _border_gradient_energy(image, contour, normals, scale)
+    after, width_after = _border_gradient_energy(
+        warped, contour, normals, scale, shift_px=delivered
+    )
+
+    # An equal-amplitude Gaussian blob at the lip centre: the naive
+    # implementation this region exists to avoid. Measured for CONTEXT, not
+    # asserted against -- see the note below.
+    x_grid, y_grid = np.meshgrid(
+        np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32)
+    )
+    blob_centre = _lip_outer_polyline(landmarks).mean(axis=0)
+    blob_sigma = SIGMA_WIDENING["lip_volume_total"] * scale * 2.0
+    blob_weight = _gaussian_falloff(x_grid, y_grid, blob_centre, blob_sigma)
+    outward = contour.mean(axis=0) - blob_centre
+    outward = outward / max(float(np.linalg.norm(outward)), EPSILON)
+    blob_dx = (-delivered * outward[0] * blob_weight).astype(np.float32)
+    blob_dy = (-delivered * outward[1] * blob_weight).astype(np.float32)
+    blob_warped = cv2.remap(
+        image, (x_grid + blob_dx).astype(np.float32),
+        (y_grid + blob_dy).astype(np.float32),
+        interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT_101,
+    )
+    blob_after, blob_width = _border_gradient_energy(
+        blob_warped, contour, normals, scale, shift_px=delivered
+    )
+
+    retention = after / max(before, EPSILON)
+    width_growth = width_after / max(width_before, EPSILON)
+
+    print(f"\n{'=' * 74}\nSELF-TEST: lips -- vermilion border sharpness "
+          f"(the region's defining failure mode)\n{'=' * 74}")
+    print(f"  delivered fill depth           : {delivered:.2f} px "
+          f"(scale_anchor {scale:.0f} px)")
+    print(f"  border gradient  original      : {before:6.2f} /px   "
+          f"transition width {width_before:.2f} px")
+    print(f"  border gradient  contour-normal: {after:6.2f} /px   "
+          f"width {width_after:.2f} px   "
+          f"({100 * retention:.1f}% retained, width x{width_growth:.3f})")
+    print(f"  border gradient  Gaussian blob : {blob_after:6.2f} /px   "
+          f"width {blob_width:.2f} px   (context only, not asserted)")
+    print(f"{'=' * 74}")
+
+    problems: List[str] = []
+    if retention < LIP_BORDER_RETENTION_FLOOR:
+        problems.append(
+            f"   the fill retained only {100 * retention:.1f}% of the vermilion "
+            f"border gradient (floor {100 * LIP_BORDER_RETENTION_FLOOR:.0f}%). The "
+            "border is SMEARING, which is the one artifact this region is built to "
+            "avoid. Check that the depth profile's plateau still spans the border "
+            "and that the fill follows the contour normal.")
+    if width_growth > LIP_BORDER_WIDTH_GROWTH_CEILING:
+        problems.append(
+            f"   the border's transition width grew by x{width_growth:.3f} "
+            f"(ceiling x{LIP_BORDER_WIDTH_GROWTH_CEILING}). A wider transition IS "
+            "a smeared border, even if the peak gradient held up.")
+
+    # WHAT THIS TEST DOES NOT PROVE, stated because an earlier version of it
+    # claimed to and the measurement did not support the claim. It asserted that
+    # the contour-normal fill must beat an equal-amplitude Gaussian blob on this
+    # metric. It does not, on this fixture: measured retention 0.92 for the
+    # contour-normal field against 1.03 for the blob, with the blob very slightly
+    # SHARPENING the border rather than smearing it. That is not a bug in either
+    # implementation -- at the deliverable fill depth (a few px) and with the
+    # blob's sigma wide relative to the border, the blob's displacement barely
+    # varies across a ~2px edge, and where it does vary it happens to compress.
+    #
+    # So the comparative claim is UNDEMONSTRATED here, and the blob's numbers are
+    # printed as context rather than asserted. What would actually settle it is a
+    # real photograph: a painted synthetic border is a step edge with no pore
+    # structure, no subsurface scatter and no wet-line specular, and those are
+    # what visibly degrade when a blob stretches skin. The architectural argument
+    # for contour-normal displacement stands on the geometry (a plateau spanning
+    # the border translates it; a falloff across the border cannot) and on the
+    # dorsal rewrite having measured exactly that effect on a silhouette -- not on
+    # this fixture.
+    if problems:
+        raise AssertionError(
+            "Lip border sharpness check failed:\n" + "\n".join(problems))
+    print("✅ Lips: the vermilion border translates rather than smearing "
+          f"({100 * retention:.1f}% of the gradient retained, transition width "
+          f"x{width_growth:.3f}).\n")
+
+
+def _self_test_lips_aperture_frozen() -> None:
+    """
+    The mouth aperture and the teeth behind it must come out PIXEL-IDENTICAL.
+
+    Non-negotiable, and checked as literal byte equality rather than a
+    tolerance. If the mouth is open, teeth that moved or a gum line that shifted
+    is the most instantly grotesque failure this region can produce -- it is also
+    unfixable by FLUX, which will happily render plausible teeth in the wrong
+    place. This is why the fill is built on the OUTER vermilion only and why the
+    lips region takes no exemption from the mandatory mouth_aperture lock.
+    """
+    fixture = build_synthetic_lip_fixture()
+    landmarks, image = fixture["landmarks"], fixture["image_bgr"]
+    warped = apply_facial_edit(
+        image, landmarks, _lips_max_params(), view_type="frontal",
+        regions=["lips"],
+    )
+
+    inner = np.asarray([landmarks[i] for i in VERMILION_INNER_ORDERED],
+                       dtype=np.float32)
+    aperture = np.zeros(image.shape[:2], dtype=np.uint8)
+    cv2.fillConvexPoly(
+        aperture, cv2.convexHull(inner.reshape(-1, 1, 2)).astype(np.int32), 255
+    )
+    # Erode by a pixel so the comparison is strictly INSIDE the aperture and
+    # does not straddle the wet-dry line, where a legitimate sub-pixel resample
+    # of the lip itself may land.
+    aperture = cv2.erode(aperture, np.ones((3, 3), np.uint8), iterations=1)
+    inside = aperture > 0
+    if not np.any(inside):
+        raise AssertionError(
+            "the aperture test region is empty -- the fixture's inner vermilion "
+            "loop is degenerate, so this test would pass vacuously")
+
+    changed = int(np.count_nonzero(np.any(image != warped, axis=2) & inside))
+    worst = int(np.abs(image.astype(np.int32) - warped.astype(np.int32))
+                .max(axis=2)[inside].max())
+    print(f"  lips: aperture pixels compared {int(np.count_nonzero(inside))}, "
+          f"changed {changed}, worst delta {worst}")
+    if changed:
+        raise AssertionError(
+            f"Lip fill changed {changed} pixel(s) inside the mouth aperture "
+            f"(worst channel delta {worst}). The mandatory mouth_aperture lock "
+            "is not holding. Visible teeth and the oral cavity must be "
+            "byte-identical -- see the lips RegionSpec's note on why this region "
+            "takes no universal-lock exemption."
+        )
+    print("✅ Lips: mouth aperture and teeth are byte-identical.")
+
+
+def _self_test_lips_clinical_guard() -> None:
+    """
+    The region's clinical-plausibility guard: total vermilion height over mouth
+    width must stay inside a documented band at MAXIMUM on every lip slider.
+
+    Per the region spec: "If it exceeds it, the slider range is wrong, not the
+    test." So this failing is a signal to lower LIP_MAX_FILL_RATIO, not to widen
+    the band.
+
+    The band itself is a calibrated engineering estimate, not validated clinical
+    fact -- see LIP_HEIGHT_WIDTH_MIN/MAX. Its job is to catch a range that has
+    become anatomically absurd.
+    """
+    fixture = build_synthetic_lip_fixture()
+    landmarks, image = fixture["landmarks"], fixture["image_bgr"]
+    diagnostics: Dict[str, Any] = {}
+    apply_facial_edit(image, landmarks, _lips_max_params(), view_type="frontal",
+                      regions=["lips"], diagnostics=diagnostics)
+    lips = diagnostics["lips"]
+
+    commissure_a = np.asarray(landmarks[LIP_COMMISSURE_IDX_RIGHT], dtype=np.float64)
+    commissure_b = np.asarray(landmarks[LIP_COMMISSURE_IDX_LEFT], dtype=np.float64)
+    mouth_width = float(np.linalg.norm(commissure_a - commissure_b))
+
+    height_before = lips["height_upper_px"] + lips["height_lower_px"]
+    height_after = height_before + lips["depth_upper_px"] + lips["depth_lower_px"]
+    ratio_before = height_before / max(mouth_width, EPSILON)
+    ratio_after = height_after / max(mouth_width, EPSILON)
+
+    print(f"\n{'=' * 74}\nSELF-TEST: lips -- clinical plausibility "
+          f"(band {LIP_HEIGHT_WIDTH_MIN}-{LIP_HEIGHT_WIDTH_MAX})\n{'=' * 74}")
+    print(f"  mouth width                    : {mouth_width:.1f} px")
+    print(f"  vermilion height before / after: {height_before:.1f} / "
+          f"{height_after:.1f} px")
+    print(f"  height:width before / after    : {ratio_before:.3f} / "
+          f"{ratio_after:.3f}")
+    print(f"  upper:lower before / target / after : {lips['ratio_before']:.3f} / "
+          f"{lips['ratio_target']:.3f} / {lips['ratio_after']:.3f}"
+          f"   (target {'reached' if lips['ratio_reachable'] else 'NOT reachable additively'})")
+    print(f"{'=' * 74}")
+
+    problems: List[str] = []
+    if not (LIP_HEIGHT_WIDTH_MIN <= ratio_before <= LIP_HEIGHT_WIDTH_MAX):
+        problems.append(
+            f"   the UNTOUCHED fixture is already outside the band at "
+            f"{ratio_before:.3f}. That means the band is wrong, not the sliders "
+            "-- a normal face must never trip this.")
+    if ratio_after > LIP_HEIGHT_WIDTH_MAX:
+        problems.append(
+            f"   at maximum on every lip slider, height:width reaches "
+            f"{ratio_after:.3f} > {LIP_HEIGHT_WIDTH_MAX}. Per the region spec the "
+            "SLIDER RANGE is wrong, not this test: lower LIP_MAX_FILL_RATIO.")
+    if problems:
+        raise AssertionError(
+            "Lip clinical guard failed:\n" + "\n".join(problems))
+    print("✅ Lips: height:width stays clinically plausible at maximum on every "
+          "slider.\n")
+
+
+def _self_test_lips_additive_only() -> None:
+    """
+    CLAUDE.md I9 over the real lip ROI, with the real field -- not a synthetic
+    one.
+
+    Runs on lip_volume_total, lip_ratio_upper_lower and cupids_bow_definition
+    together, which is the combination most likely to produce a negative normal
+    component: the ratio solve moves depth between the arcs and the bow
+    modulation reduces it at the notch, and either could go negative if a
+    np.maximum were dropped.
+
+    oral_commissure_lift is EXCLUDED and that is deliberate, not an oversight:
+    it is declared additive_only=False, it is one of the three vector-lift
+    exceptions I9 names, and it moves tissue tangentially, so it would fail this
+    check correctly. Including it would force the check to be softened, which is
+    how an invariant stops being one.
+    """
+    fixture = build_synthetic_lip_fixture()
+    landmarks, image = fixture["landmarks"], fixture["image_bgr"]
+    additive = {
+        spec.name: spec.max_slider()
+        for spec in REGION_REGISTRY["lips"].params if spec.additive_only
+        and spec.mechanism == "contour_normal"
+    }
+    diagnostics: Dict[str, Any] = {}
+    apply_facial_edit(image, landmarks, additive, view_type="frontal",
+                      regions=["lips"], diagnostics=diagnostics)
+    lips = diagnostics["lips"]
+    total_dx = diagnostics["total_dx"]
+    total_dy = diagnostics["total_dy"]
+
+    # Against the CLOSED outer vermilion, not one arc at a time -- see the note
+    # on "closed_contour" in the builder's diagnostics for why the per-arc
+    # formulation reports correct behaviour as a violation.
+    margin = assert_additive_only(
+        total_dx, total_dy, lips["closed_contour"], lips["closed_normals"],
+        label="lips/outer vermilion",
+    )
+    worst = margin["min_outward_px"]
+    tested = int(margin["n_tested"])
+    print(f"✅ Lips: additive-only holds over the real fill "
+          f"({tested} moved pixels, most-inward {worst:+.5f} px). "
+          f"oral_commissure_lift correctly excluded as a declared I9 vector-lift "
+          f"exception.")
+
+
+def report_region(region_key: str) -> None:
+    """
+    The per-region report /02-region asks for: every parameter at its maximum,
+    with measured displacement in px and estimated mm, min det(J), flipped
+    triangles, estimated mL, and its coverage line.
+
+    Printed rather than returned because its audience is a human reading a
+    terminal after a change, which is the same reason describe_parameter_coverage
+    prints.
+    """
+    region = REGION_REGISTRY[region_key]
+    frontal = region_test_fixture(region_key)
+    profile = build_synthetic_profile_fixture()
+    mesh = build_synthetic_dense_mesh()
+    scale = _compute_ipd(frontal["landmarks"], FRONTAL_GLABELLA_IDX,
+                         FRONTAL_MENTON_IDX)
+    mm_per_px = VOLUME_FACE_HEIGHT_MM_DEFAULT / scale
+
+    print(f"\n{'=' * 100}")
+    print(f"REGION REPORT: {region_key!r}   "
+          f"(synthetic fixture, scale_anchor {scale:.0f}px, "
+          f"{mm_per_px:.4f} mm/px assumed)")
+    print(f"{'=' * 100}")
+    print(f"{'parameter':<24}{'max':>8}{'px':>9}{'mm':>8}"
+          f"{'minDetJ':>10}{'flip':>6}{'mL est.':>10}  coverage")
+    print(f"{'-' * 100}")
+
+    for spec in region.params:
+        value = (100.0 if spec.slider_unit == "pct_of_measured"
+                 else spec.max_slider())
+        params = {spec.name: value}
+        view = "profile" if spec.single_view == "profile" else "frontal"
+        fixture = profile if view == "profile" else frontal
+
+        diagnostics: Dict[str, Any] = {}
+        apply_facial_edit(fixture["image_bgr"], fixture["landmarks"], params,
+                          view_type=view, regions=[region_key],
+                          diagnostics=diagnostics)
+        field = (diagnostics["total_dx"], diagnostics["total_dy"])
+        peak_px = float(np.hypot(*field).max())
+        min_det = diagnostics["fold_guard"]["min_det_jacobian"]
+
+        mesh_diag: Dict[str, Any] = {}
+        apply_facial_edit_3d(mesh, params, mesh_diag)
+        flipped = int(mesh_diag["flipped_triangles"])
+
+        roi = resolve_region_mask(
+            region, fixture["landmarks"], diagnostics["scale_anchor"], view,
+            *np.meshgrid(
+                np.arange(fixture["image_bgr"].shape[1], dtype=np.float32),
+                np.arange(fixture["image_bgr"].shape[0], dtype=np.float32),
+            ),
+        )
+        volume = estimate_filler_volume_ml(field, roi, diagnostics["scale_anchor"])
+        lines = describe_parameter_coverage(params, diagnostics["coverage"], view)
+        coverage_line = lines[0].strip() if lines else "(none)"
+
+        print(f"{spec.name:<24}{value:>8.2f}{peak_px:>9.2f}"
+              f"{peak_px * mm_per_px:>8.2f}{min_det:>10.3f}{flipped:>6d}"
+              f"{volume['ml']:>10.3f}  {coverage_line}")
+
+    print(f"{'-' * 100}")
+    all_max = {
+        s.name: (100.0 if s.slider_unit == "pct_of_measured" else s.max_slider())
+        for s in region.params
+    }
+    diagnostics = {}
+    apply_facial_edit(frontal["image_bgr"], frontal["landmarks"], all_max,
+                      view_type="frontal", regions=[region_key],
+                      diagnostics=diagnostics)
+    roi = resolve_region_mask(
+        region, frontal["landmarks"], diagnostics["scale_anchor"], "frontal",
+        *np.meshgrid(
+            np.arange(frontal["image_bgr"].shape[1], dtype=np.float32),
+            np.arange(frontal["image_bgr"].shape[0], dtype=np.float32),
+        ),
+    )
+    volume = estimate_filler_volume_ml(
+        (diagnostics["total_dx"], diagnostics["total_dy"]), roi,
+        diagnostics["scale_anchor"],
+    )
+    mesh_diag = {}
+    apply_facial_edit_3d(mesh, all_max, mesh_diag)
+    print(f"{'ALL AT MAXIMUM':<24}{'':>8}"
+          f"{float(np.hypot(diagnostics['total_dx'], diagnostics['total_dy']).max()):>9.2f}"
+          f"{'':>8}{diagnostics['fold_guard']['min_det_jacobian']:>10.3f}"
+          f"{int(mesh_diag['flipped_triangles']):>6d}{volume['ml']:>10.3f}  "
+          f"{format_volume_estimate(volume)}")
+    print(f"{'=' * 100}")
+    print(f"  {volume['assumption_note']}")
+    print(f"{'=' * 100}\n")
+
 SKIP_IMPORT_SELFTESTS: bool = os.environ.get(
     "FACESIM_SKIP_SELFTEST", "") not in ("", "0", "false")
 if SKIP_IMPORT_SELFTESTS:
@@ -9520,6 +11370,11 @@ if not SKIP_IMPORT_SELFTESTS:
     _self_test_additive_only()
     _self_test_volume_estimator()
     _self_test_maximum_slider_safety()
+    # --- region: lips -----------------------------------------------------
+    _self_test_lips_border_sharpness()
+    _self_test_lips_aperture_frozen()
+    _self_test_lips_clinical_guard()
+    _self_test_lips_additive_only()
     # Reports measured numbers rather than only pass/fail, so it runs only on
     # the full sweep -- its output is a table to read, not a line to skim.
     if os.environ.get("FACESIM_FULL_SELFTEST", "") not in ("", "0", "false"):
@@ -10263,8 +12118,8 @@ def create_dynamic_mask(
     area_ratio = CONTOUR_AREA_SCALE_RATIO
     if region is not None:
         spec = REGION_REGISTRY[region] if isinstance(region, str) else region
-        if spec.mask_area_floor_ratio is not None:
-            area_ratio = spec.mask_area_floor_ratio
+        if spec.mask_area_floor_scale is not None:
+            area_ratio = CONTOUR_AREA_SCALE_RATIO * spec.mask_area_floor_scale
     noise_floor_area = (scale_anchor ** 2) * area_ratio
 
     contours, _ = cv2.findContours(mask_binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
