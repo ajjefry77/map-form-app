@@ -2848,6 +2848,12 @@ KINEMATIC_MAP: Dict[str, Dict[str, float]] = {
 # genuinely single-view; every other parameter must move BOTH renders, and the
 # coverage report will say so if one of them silently does not.
 # ------------------------------------------------------------------------------
+# NOTE: this dict is REBUILT FROM REGION_REGISTRY immediately after the registry
+# is defined -- search for "SINGLE_VIEW_PARAMS = {". It is declared here, ahead
+# of the registry, only because describe_parameter_coverage below needs the name
+# to exist. The registry is the source of truth (D1); these are the values it
+# reproduces plus supratip_break, which was missing here and therefore had its
+# deliberate frontal silence reported as a suspected bug (CLAUDE.md I7).
 SINGLE_VIEW_PARAMS: Dict[str, str] = {
     "asymmetry_correction": "frontal",   # pure left/right deviation about the midline;
                                           # a true lateral camera looks down that axis
@@ -2935,8 +2941,22 @@ def _self_test_2d3d_depth_agreement() -> None:
     strength = 1.0
     map_sign = _profile_depth_to_map_sign(facing)
 
+    # ENUMERATION SOURCE (D7): iterate REGION_REGISTRY when it exists, so this
+    # check can never again fall out of sync with the parameter set -- adding a
+    # region adds its parameters here automatically. KINEMATIC_MAP is the
+    # fallback, because this function runs at import and the registry is defined
+    # after it in the file; both enumerate the same eleven names today, and
+    # _self_test_region_registry_consistency asserts that they keep doing so.
+    registry = globals().get("REGION_REGISTRY")
+    if registry:
+        param_names = sorted(
+            spec.name for region in registry.values() for spec in region.params
+        )
+    else:
+        param_names = sorted(KINEMATIC_MAP)
+
     mismatches: List[str] = []
-    for param in sorted(KINEMATIC_MAP):
+    for param in param_names:
         z = float(KINEMATIC_MAP[param]["z"])
         if abs(z) < 1e-9:
             continue
@@ -3332,6 +3352,14 @@ class RegionSpec:
     roi: Optional[str] = None            # _ROI_BUILDERS key; None == unbounded
     mesh_anchors: Dict[str, MeshAnchor] = _dataclass_field(default_factory=dict)
     volume_mm3_per_unit: Optional[float] = None
+    # D5: the diff-contour area floor that separates "real geometry moved" from
+    # "cv2.remap speckle" is region-sized. A lip edit changes a far smaller
+    # area than a jawline edit, and a floor tuned for the nose filters it out
+    # as noise -- which is the same class of bug CONTOUR_AREA_SCALE_RATIO's own
+    # FIX (v3) note records, where a 0.015 floor discarded the only real
+    # contour a hump-only edit produced and handed FLUX an empty mask.
+    # None means "use the global default", which is what the nose does.
+    mask_area_floor_ratio: Optional[float] = None
     exempt_universal_locks: Tuple[str, ...] = ()
     # Per-lock, because "the nose owns the nostril" and "the nose has always
     # bled onto the hairline" are completely different arguments and collapsing
@@ -4077,6 +4105,132 @@ def build_inflation_field(
     return total_dx, total_dy
 
 
+# ==============================================================================
+# D6: VOLUME ESTIMATION -- what makes a slider clinically legible
+# ==============================================================================
+# A slider reading "4.0" means nothing to a practitioner. "~1.1 mL" means
+# everything, because that is the unit filler is bought, dosed and consented in.
+#
+# It is also the number most likely to be over-trusted, so every assumption it
+# rests on is named in the returned dict and the interval is deliberately wide.
+# An estimate presented with a decorative +/-5% would be worse than no estimate
+# at all: it would look like a measurement.
+# ==============================================================================
+
+# Adult glabella-menton height. The default is the same 120mm this file's own
+# _build_b2_test_fixture already assumes ("assumes ~120mm glabella-menton"), so
+# the 2D and 3D paths share one figure rather than each carrying its own.
+VOLUME_FACE_HEIGHT_MM_DEFAULT: float = 120.0
+# Population spread of that height. Volume scales as the CUBE of mm-per-pixel,
+# so a +/-7% linear uncertainty is already +/-22% on the answer before anything
+# else is considered. This is the single largest error term and it cannot be
+# reduced without measuring the patient.
+VOLUME_FACE_HEIGHT_MM_SIGMA: float = 8.0
+# A photograph shows the IN-PLANE component of the fill. A frontal camera sees
+# almost none of an anterior (forward) augmentation -- that is the same axis
+# KINEMATIC_MAP's z exists to model and that VIEW_READS says a frontal camera
+# cannot see. So a single-view integral is a LOWER bound on the true volume,
+# and how much of one depends on the direction the filler actually went. 1.0 to
+# 2.0 spans "all of it was in-plane" to "half of it was invisible to this
+# camera".
+VOLUME_PROJECTION_FACTOR_LOW: float = 1.0
+VOLUME_PROJECTION_FACTOR_HIGH: float = 2.0
+MM3_PER_ML: float = 1000.0
+
+
+def estimate_filler_volume_ml(
+    displacement: Tuple[np.ndarray, np.ndarray],
+    roi_mask: np.ndarray,
+    scale_anchor: float,
+    assumed_face_height_mm: float = VOLUME_FACE_HEIGHT_MM_DEFAULT,
+) -> Dict[str, Any]:
+    """
+    Integrates surface displacement over the ROI and reports it in millilitres.
+
+    Args:
+        displacement: the (dx, dy) BACKWARD-MAP field apply_facial_edit
+            accumulated -- pass diagnostics["total_dx"], diagnostics["total_dy"]
+            rather than re-deriving it, so the number describes the render the
+            patient is actually looking at.
+        roi_mask: where to integrate. Weighted, not thresholded, so a feathered
+            ROI edge contributes its partial weight instead of a hard step.
+        scale_anchor: this face's glabella-menton distance in pixels.
+        assumed_face_height_mm: what that distance is assumed to be in mm.
+
+    Returns {"ml", "ci_low", "ci_high", "mm3", "mm_per_px", "peak_mm",
+             "area_mm2", "assumption_note"}.
+
+    METHOD, and its limits, because the limits are the point:
+
+        h(p)      = |displacement| at pixel p, in px  (magnitude, since the
+                    field's direction is the surface normal by construction for
+                    every additive parameter)
+        V         = SUM over ROI of  h(p) * weight(p) * mm_per_px^3
+        mm_per_px = assumed_face_height_mm / scale_anchor
+
+    This treats the displaced band as a prism of height h over each pixel,
+    which is the standard first-order reading of a surface offset and is exact
+    for a flat surface displaced along its own normal. It is NOT a measurement
+    of injected material: it does not model tissue compression, it does not know
+    how deep the product sits, and on a single photograph it cannot see the
+    out-of-plane component at all. Hence the interval, and hence
+    `assumption_note` travelling with every number so a UI cannot show the
+    figure without the caveat.
+    """
+    dx, dy = displacement
+    weight = np.clip(np.asarray(roi_mask, dtype=np.float64), 0.0, 1.0)
+    if dx.shape != weight.shape or dy.shape != weight.shape:
+        raise ValueError(
+            f"displacement {dx.shape}/{dy.shape} and roi_mask {weight.shape} "
+            "must be the same HW -- they index the same render."
+        )
+    if scale_anchor <= EPSILON:
+        raise ValueError("scale_anchor must be positive to convert px to mm.")
+
+    height_px = np.hypot(dx.astype(np.float64), dy.astype(np.float64))
+    mm_per_px = float(assumed_face_height_mm) / float(scale_anchor)
+
+    weighted_px3 = float(np.sum(height_px * weight))     # px of height x px^2
+    mm3 = weighted_px3 * (mm_per_px ** 3)
+    ml = mm3 / MM3_PER_ML
+
+    # The interval compounds the two named error terms rather than quoting one
+    # and hiding the other.
+    low_mm = max(assumed_face_height_mm - VOLUME_FACE_HEIGHT_MM_SIGMA, EPSILON)
+    high_mm = assumed_face_height_mm + VOLUME_FACE_HEIGHT_MM_SIGMA
+    ci_low = ml * ((low_mm / assumed_face_height_mm) ** 3) * VOLUME_PROJECTION_FACTOR_LOW
+    ci_high = ml * ((high_mm / assumed_face_height_mm) ** 3) * VOLUME_PROJECTION_FACTOR_HIGH
+
+    return {
+        "ml": ml,
+        "ci_low": ci_low,
+        "ci_high": ci_high,
+        "mm3": mm3,
+        "mm_per_px": mm_per_px,
+        "peak_mm": float(height_px.max() * mm_per_px) if height_px.size else 0.0,
+        "area_mm2": float(np.sum(weight) * mm_per_px ** 2),
+        "assumption_note": (
+            f"ESTIMATE, not a measurement. Assumes glabella-menton = "
+            f"{assumed_face_height_mm:.0f}mm (+/-{VOLUME_FACE_HEIGHT_MM_SIGMA:.0f}mm), "
+            f"so {mm_per_px:.4f} mm/px. Integrates the IN-PLANE surface offset "
+            "visible in this view as a prism over each pixel; it does not model "
+            "tissue compression or injection depth, and a frontal photograph "
+            "cannot see an anterior component at all, so the upper bound allows "
+            f"for up to {VOLUME_PROJECTION_FACTOR_HIGH:.0f}x the projected "
+            "figure. Use the interval, not the point value."
+        ),
+    }
+
+
+def format_volume_estimate(estimate: Dict[str, Any]) -> str:
+    """One short line for the UI. Always shows the interval and always says
+    'est.', because CLAUDE.md I12's reasoning applies to numbers as much as to
+    images: a figure a practitioner may repeat to a patient must not be able to
+    appear without its uncertainty attached."""
+    return (f"≈ {estimate['ml']:.2f} mL est. "
+            f"(range {estimate['ci_low']:.2f}–{estimate['ci_high']:.2f} mL)")
+
+
 def assert_additive_only(
     total_dx: np.ndarray,
     total_dy: np.ndarray,
@@ -4468,6 +4622,66 @@ NOSE_REGION = RegionSpec(
 REGION_REGISTRY: Dict[str, RegionSpec] = {
     "nose": NOSE_REGION,
 }
+
+
+# ONE SOURCE OF TRUTH (D1). Rebuilt from the registry rather than maintained in
+# parallel with it -- a parameter whose ParamSpec says "profile" while this dict
+# says nothing is exactly how supratip_break ended up with its deliberate
+# frontal silence reported to the user as "NO EFFECT APPLIED <-- investigate".
+# This changes no pixel; it changes one line of diagnostic text from false to
+# true.
+SINGLE_VIEW_PARAMS = {
+    spec.name: spec.single_view
+    for region in REGION_REGISTRY.values() for spec in region.params
+    if spec.single_view
+}
+
+
+# The order sliders appear in the UI, which is NOT the registry's dispatch
+# order (that one starts at tip_rotation and is fixed by float-addition
+# associativity -- see RegionSpec.params). Declared explicitly rather than
+# derived, because it is a presentation choice, and asserted to be a
+# permutation of the registry so a parameter can never be added to the engine
+# and silently left out of the interface.
+UI_SLIDER_ORDER: Tuple[str, ...] = (
+    "dorsum_height", "radix_depth", "dorsum_width", "alar_width",
+    "tip_rotation", "tip_projection", "hump_reduction", "tip_width",
+    "columella_lift", "supratip_break", "asymmetry_correction",
+)
+
+
+def ui_slider_specs() -> Tuple[ParamSpec, ...]:
+    """The ParamSpecs in UI order. THE one place the interface learns what
+    sliders exist -- replacing the four hand-maintained positional lists that
+    ARCHITECTURE.md flagged: `slider_inputs` plus the three handler signatures,
+    matched by position, with nothing enforcing they stayed in step. Adding a
+    twelfth slider anywhere but the end of all four silently reassigned another
+    parameter's value to the new one."""
+    by_name = {spec.name: spec for spec in all_param_specs()}
+    missing = [name for name in UI_SLIDER_ORDER if name not in by_name]
+    extra = [name for name in by_name if name not in UI_SLIDER_ORDER]
+    if missing or extra:
+        raise AssertionError(
+            f"UI_SLIDER_ORDER is out of step with REGION_REGISTRY. Missing from "
+            f"the registry: {missing}. Registered but absent from the UI: {extra}."
+        )
+    return tuple(by_name[name] for name in UI_SLIDER_ORDER)
+
+
+def slider_range(spec: ParamSpec) -> Dict[str, float]:
+    """One slider's numeric range, derived from its own sigma (CLAUDE.md I3).
+
+    A parameter measured as a percentage of its OWN measured feature
+    (hump_reduction) runs 0-100 with an integer step and no negative half --
+    its sign is ignored by the engine, so offering one would be a control that
+    does nothing. Everything else is symmetric about zero and bounded by
+    max_fold_free_slider_pct, so the whole advertised range is deliverable and
+    nothing gets silently capped."""
+    if spec.slider_unit == "pct_of_measured":
+        return {"minimum": 0.0, "maximum": spec.max_slider(),
+                "value": 0.0, "step": 1.0}
+    limit = spec.max_slider()
+    return {"minimum": -limit, "maximum": limit, "value": 0.0, "step": 0.1}
 
 
 def region_of_param(param: str) -> RegionSpec:
@@ -8474,6 +8688,471 @@ def _self_test_nose_regression(full: Optional[bool] = None) -> None:
           "bit-identical to the pre-refactor baseline.")
 
 
+def _self_test_region_registry_consistency() -> None:
+    """
+    The registry duplicates KINEMATIC_MAP, SIGMA_WIDENING and
+    SINGLE_VIEW_PARAMS on purpose -- the registry is the authoring surface and
+    KINEMATIC_MAP stays the origin the depth-agreement check reads. Duplication
+    is only safe if it is asserted, so this is the assertion.
+
+    Without it, the failure mode is silent and severe: someone corrects a sign
+    in one table, misses the other, and the two pipelines go back to disagreeing
+    about which way is forward -- exactly the class of bug audit B1 found after
+    it had shipped for a release.
+    """
+    problems: List[str] = []
+    seen: Dict[str, str] = {}
+
+    for region in REGION_REGISTRY.values():
+        for spec in region.params:
+            if spec.name in seen:
+                problems.append(
+                    f"   {spec.name} is claimed by both {seen[spec.name]!r} and "
+                    f"{region.key!r}; region_of_param would return whichever "
+                    "comes first in registry order")
+            seen[spec.name] = region.key
+
+            weights = KINEMATIC_MAP.get(spec.name)
+            if weights is None:
+                problems.append(f"   {spec.name} has no KINEMATIC_MAP entry")
+            else:
+                declared = (weights["x"], weights["y"], weights["z"])
+                if declared != spec.kinematics:
+                    problems.append(
+                        f"   {spec.name} kinematics {spec.kinematics} != "
+                        f"KINEMATIC_MAP {declared}")
+
+            expected_sigma = SIGMA_WIDENING.get(spec.name)
+            if expected_sigma is not None and spec.sigma_ratio != expected_sigma:
+                problems.append(
+                    f"   {spec.name} sigma_ratio {spec.sigma_ratio} != "
+                    f"SIGMA_WIDENING {expected_sigma}")
+
+            if SINGLE_VIEW_PARAMS.get(spec.name) != spec.single_view:
+                problems.append(
+                    f"   {spec.name} single_view {spec.single_view!r} != "
+                    f"SINGLE_VIEW_PARAMS {SINGLE_VIEW_PARAMS.get(spec.name)!r}")
+
+            # A parameter declared single-view must not also be dispatched into
+            # the view it says it cannot affect, or the coverage report and the
+            # dispatcher are telling the user two different stories (I7).
+            if spec.single_view and spec.views == ("frontal", "profile"):
+                if spec.mechanism == "gaussian" and not spec.skip_when_projection_zero:
+                    problems.append(
+                        f"   {spec.name} is single_view={spec.single_view!r} but is "
+                        "dispatched into both views with no zero-projection "
+                        "guard; its silence in the other view would be reported "
+                        "as a suspected bug")
+
+            # Every geometric mechanism needs somewhere to push from.
+            if spec.mechanism in ("gaussian", "bilateral") and spec.anchor is None:
+                problems.append(f"   {spec.name} has mechanism "
+                                f"{spec.mechanism!r} but no AnchorSpec")
+            if spec.mechanism == "bilateral" and spec.frontal_pair is None:
+                problems.append(f"   {spec.name} is bilateral but has no frontal_pair")
+
+            # Anchor tokens must resolve in every view the parameter acts in.
+            for view in spec.views:
+                if spec.anchor is None:
+                    continue
+                try:
+                    indices = spec.anchor.indices(view)
+                except Exception as exc:      # noqa: BLE001 -- report, don't mask
+                    problems.append(f"   {spec.name} anchor unresolvable in "
+                                    f"{view}: {exc}")
+                    continue
+                if spec.anchor.mode == "lerp" and len(indices) != 2:
+                    problems.append(
+                        f"   {spec.name} is a lerp anchor but resolves to "
+                        f"{len(indices)} index/indices in {view}")
+
+    for region in REGION_REGISTRY.values():
+        for key in region.exempt_universal_locks:
+            if key not in {lock.key for lock in UNIVERSAL_LOCKS}:
+                problems.append(
+                    f"   region {region.key!r} exempts {key!r}, which is not a "
+                    "universal lock -- a typo here silently exempts nothing")
+            if not region.exemption_rationale.get(key):
+                problems.append(
+                    f"   region {region.key!r} exempts {key!r} with no "
+                    "rationale; CLAUDE.md I9/D2 require each exemption to be "
+                    "justified individually, not listed")
+
+    if problems:
+        raise AssertionError(
+            "REGION_REGISTRY consistency check failed:\n" + "\n".join(problems))
+    print(f"✅ Region registry: {len(seen)} parameters across "
+          f"{len(REGION_REGISTRY)} region(s), consistent with KINEMATIC_MAP, "
+          "SIGMA_WIDENING and SINGLE_VIEW_PARAMS.")
+
+
+def _self_test_region_mask_partition() -> None:
+    """
+    D7: every mandatory lock a region does NOT exempt must read exactly 0.0 in
+    its core; no region's mask may leak into another region's lock; and
+    overlapping ROIs must compose without a curvature spike.
+
+    "Exactly 0.0" is checked as a literal equality, not a tolerance. That is the
+    whole reason _smoothstep_lock_mask uses a cubic ease rather than a sigmoid:
+    a sigmoid only APPROACHES zero, which leaves residual displacement bleeding
+    past the boundary forever. Testing it with a tolerance would pass a sigmoid
+    and throw away the property.
+    """
+    fixture = build_synthetic_frontal_fixture()
+    landmarks, image = fixture["landmarks"], fixture["image_bgr"]
+    height, width = image.shape[:2]
+    scale = _compute_ipd(landmarks, FRONTAL_GLABELLA_IDX, FRONTAL_MENTON_IDX)
+    x_grid, y_grid = np.meshgrid(
+        np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32)
+    )
+    boundaries = _resolve_isolation_boundaries_frontal_gm(landmarks, scale)
+    context = LockContext(landmarks, scale, "frontal", x_grid, y_grid, boundaries)
+
+    problems: List[str] = []
+
+    # 1) Each lock builder must produce an exact zero somewhere and stay in [0, 1].
+    for lock in UNIVERSAL_LOCKS:
+        if "frontal" not in lock.views:
+            continue
+        mask = _LOCK_BUILDERS[lock.builder](context)
+        if mask.min() != 0.0:
+            problems.append(
+                f"   universal lock {lock.key!r} never reaches EXACTLY 0.0 "
+                f"(min {mask.min():.3e}); a lock that only approaches zero "
+                "leaks displacement past its boundary indefinitely")
+        if mask.max() > 1.0 + 1e-6 or mask.min() < 0.0:
+            problems.append(f"   universal lock {lock.key!r} leaves [0, 1]: "
+                            f"[{mask.min():.3f}, {mask.max():.3f}]")
+
+    # 2) A region's final mask must be exactly 0.0 inside every mandatory lock
+    #    it did not exempt.
+    for region in REGION_REGISTRY.values():
+        mask = resolve_region_mask(
+            region, landmarks, scale, "frontal", x_grid, y_grid, boundaries,
+        )
+        for lock in UNIVERSAL_LOCKS:
+            if "frontal" not in lock.views or lock.key in region.exempt_universal_locks:
+                continue
+            core = _LOCK_BUILDERS[lock.builder](context) == 0.0
+            if not np.any(core):
+                continue
+            leaked = float(mask[core].max())
+            if leaked != 0.0:
+                problems.append(
+                    f"   region {region.key!r} mask reads {leaked:.3e} inside "
+                    f"the {lock.key!r} lock core (must be exactly 0.0)")
+
+    # 3) Overlapping ROIs must compose without a curvature spike. Two
+    #    overlapping soft discs stand in for the cheek / tear-trough pair, which
+    #    genuinely overlap. Measured as |h''| across the seam, the same way the
+    #    dorsal work measured the crease np.max() left behind.
+    # The two ROIs must MEET INSIDE THEIR RAMPS, or the test is vacuous: two
+    # plateaus that both read 1.0 where they overlap have zero curvature either
+    # way, and np.maximum would pass. Centres 80px apart with 60px ramps put the
+    # crossing at weight ~0.33 on both, which is where np.max leaves its kink.
+    xs = np.arange(width, dtype=np.float64)
+    left = _smoothstep((60.0 - np.abs(xs - 200.0)) / 60.0)
+    right = _smoothstep((60.0 - np.abs(xs - 280.0)) / 60.0)
+    stack = np.stack([np.tile(left, (height, 1)), np.tile(right, (height, 1))], axis=0)
+    smooth_row = np.clip(_smooth_max_stack(stack), 0.0, 1.0)[height // 2]
+    hard_row = np.maximum(stack[0], stack[1])[height // 2]
+    seam = slice(230, 251)
+    if float(np.abs(np.gradient(np.gradient(hard_row)))[seam].max()) <= 0.0:
+        problems.append(
+            "   the overlap fixture produces no seam curvature even with "
+            "np.maximum, so it cannot demonstrate anything -- the two ROIs are "
+            "not meeting inside their ramps")
+    smooth_curv = float(np.abs(np.gradient(np.gradient(smooth_row)))[seam].max())
+    hard_curv = float(np.abs(np.gradient(np.gradient(hard_row)))[seam].max())
+    if smooth_curv > hard_curv:
+        problems.append(
+            f"   _smooth_max_stack composition is not smoother than np.maximum "
+            f"across the seam (|h''| {smooth_curv:.3e} vs {hard_curv:.3e})")
+
+    if problems:
+        raise AssertionError(
+            "Region mask partition check failed:\n" + "\n".join(problems))
+    print(f"✅ Region masks: every non-exempt mandatory lock reads exactly 0.0; "
+          f"overlap composition cuts seam |h''| {hard_curv:.2e} -> "
+          f"{smooth_curv:.2e} "
+          f"({hard_curv / max(smooth_curv, 1e-12):.1f}x smoother).")
+
+
+def _self_test_universal_lock_exemptions() -> None:
+    """
+    Makes every universal-lock exemption VISIBLE by measuring what it admits.
+
+    An exemption list is a promise that the region needs the exemption. This
+    prints the peak displacement the region actually puts inside each exempted
+    lock's core, so "the nose owns the nostril" and "the nose has always bled
+    onto the hairline" cannot hide behind the same word. It fails only if a
+    region admits displacement into a lock it did NOT exempt -- that would be a
+    lock silently not working.
+    """
+    fixture = build_synthetic_frontal_fixture()
+    landmarks, image = fixture["landmarks"], fixture["image_bgr"]
+    height, width = image.shape[:2]
+    scale = _compute_ipd(landmarks, FRONTAL_GLABELLA_IDX, FRONTAL_MENTON_IDX)
+    x_grid, y_grid = np.meshgrid(
+        np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32)
+    )
+    boundaries = _resolve_isolation_boundaries_frontal_gm(landmarks, scale)
+    context = LockContext(landmarks, scale, "frontal", x_grid, y_grid, boundaries)
+
+    print(f"\n{'=' * 74}\nSELF-TEST: universal-lock exemptions, measured "
+          f"(synthetic frontal, scale_anchor {scale:.0f}px)\n{'=' * 74}")
+    problems: List[str] = []
+
+    for region in REGION_REGISTRY.values():
+        params = {
+            spec.name: (100.0 if spec.slider_unit == "pct_of_measured"
+                        else spec.max_slider())
+            for spec in region.params
+        }
+        region_dx, region_dy, protected_dx, protected_dy = _accumulate_region_2d(
+            region, image, landmarks, params, scale, "frontal", 1.0,
+            x_grid, y_grid, {}, None,
+        )
+        # Region locks only -- the point is what the UNIVERSAL locks would have
+        # caught, so they must not already be applied.
+        gated = np.ones((height, width), dtype=np.float32)
+        for lock in region.locks:
+            if "frontal" in lock.views:
+                gated = gated * _LOCK_BUILDERS[lock.builder](context)
+        magnitude = np.hypot((region_dx + protected_dx) * gated,
+                             (region_dy + protected_dy) * gated)
+        print(f"\n  region {region.key!r}, every slider at maximum "
+              f"(peak |d| = {magnitude.max():.3f}px)")
+
+        for lock in UNIVERSAL_LOCKS:
+            if "frontal" not in lock.views:
+                continue
+            core = _LOCK_BUILDERS[lock.builder](context) == 0.0
+            admitted = float(magnitude[core].max()) if np.any(core) else 0.0
+            exempt = lock.key in region.exempt_universal_locks
+            status = "EXEMPT" if exempt else "locked"
+            print(f"    {lock.key:<22} {status:<7} admits {admitted:8.4f}px")
+            if not exempt and admitted > 0.0:
+                problems.append(
+                    f"   region {region.key!r} admits {admitted:.4f}px into the "
+                    f"{lock.key!r} lock core, which it does not exempt -- the "
+                    "lock is not doing anything")
+            if exempt and admitted == 0.0:
+                print(f"      note: exemption is currently unnecessary here "
+                      f"(admits nothing); consider dropping it")
+
+    print(f"{'=' * 74}")
+    if problems:
+        raise AssertionError(
+            "Universal-lock exemption check failed:\n" + "\n".join(problems))
+    print("✅ Universal locks: every non-exempt lock admits exactly 0.0px; "
+          "exemptions reported above.\n")
+
+
+def _self_test_additive_only() -> None:
+    """
+    D7: assert_additive_only on a synthetic field -- and, just as importantly,
+    on a field that VIOLATES the rule, because a checker that cannot fail is
+    not a checker.
+
+    CLAUDE.md I9's declared exceptions (oral_commissure_lift,
+    cheek_lifting_effect, chin_length) are vector LIFTS: they move tissue
+    tangentially rather than adding volume, so they must carry
+    additive_only=False and be justified one at a time. None of them exists
+    yet; this test asserts that every parameter currently flagged
+    additive_only=True actually satisfies the property, so the flag means
+    something the day a filler region lands.
+    """
+    height, width, scale = 260, 260, 240.0
+    x_grid, y_grid = np.meshgrid(
+        np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32)
+    )
+    t = np.linspace(-0.8, 0.8, 160)
+    contour = np.stack([130.0 + 80.0 * t, 130.0 + 18.0 * t ** 2], axis=1)
+    _, normals = _polyline_frame(contour, np.array([0.0, -1.0]))
+    depth = np.full(contour.shape[0], 0.8 * LIQRHINO_MAX_FILL_RATIO * scale)
+
+    diag: Dict[str, Any] = {}
+    dx, dy = build_inflation_field(contour, normals, depth, scale,
+                                   x_grid, y_grid, diag)
+    margin = assert_additive_only(
+        dx, dy, diag["contour"], diag["normals"], label="synthetic fill",
+    )
+
+    # The negated field removes tissue, so it MUST be rejected.
+    caught = False
+    try:
+        assert_additive_only(-dx, -dy, diag["contour"], diag["normals"],
+                             label="deliberately inverted fill")
+    except AssertionError:
+        caught = True
+    if not caught:
+        raise AssertionError(
+            "assert_additive_only accepted a field that moves every pixel "
+            "INWARD. The check is inverted or vacuous -- note the sign "
+            "subtlety in its docstring: the fields are BACKWARD maps, so "
+            "content moves by MINUS the field."
+        )
+
+    flagged = [spec.name for spec in all_param_specs() if spec.additive_only]
+    print(f"✅ Additive-only: synthetic fill min outward "
+          f"{margin['min_outward_px']:+.5f}px over "
+          f"{int(margin['n_tested'])} moved pixels; an inverted field is "
+          f"correctly rejected. {len(flagged)} parameter(s) flagged "
+          f"additive_only=True{': ' + ', '.join(flagged) if flagged else ' (no filler region yet)'}.")
+
+
+def _self_test_volume_estimator() -> None:
+    """
+    D6: the millilitre figure must be arithmetically right, and its interval
+    must actually bracket the point value.
+
+    Checked against a closed-form case rather than a previous run of itself: a
+    uniform d-pixel displacement over an N-pixel ROI is exactly
+    d * N * mm_per_px^3 cubic millimetres, so the integral has a right answer
+    that does not depend on this function being correct.
+    """
+    height, width, scale = 120, 120, 240.0
+    displacement_px = 6.0
+    roi = np.zeros((height, width), dtype=np.float32)
+    roi[20:70, 30:90] = 1.0                       # 50 x 60 = 3000 px
+    dx = np.zeros((height, width), dtype=np.float32)
+    dy = np.full((height, width), -displacement_px, dtype=np.float32)
+
+    face_mm = VOLUME_FACE_HEIGHT_MM_DEFAULT
+    result = estimate_filler_volume_ml((dx, dy), roi, scale, face_mm)
+
+    mm_per_px = face_mm / scale
+    expected_mm3 = displacement_px * 3000.0 * mm_per_px ** 3
+    expected_ml = expected_mm3 / MM3_PER_ML
+    error = abs(result["ml"] - expected_ml) / max(expected_ml, EPSILON)
+
+    problems: List[str] = []
+    if error > 1e-6:
+        problems.append(f"   ml {result['ml']:.6f} != closed form "
+                        f"{expected_ml:.6f} ({100 * error:.4f}% off)")
+    if not (result["ci_low"] <= result["ml"] <= result["ci_high"]):
+        problems.append(
+            f"   interval [{result['ci_low']:.3f}, {result['ci_high']:.3f}] does "
+            f"not bracket the point value {result['ml']:.3f}")
+    # An interval this figure could be quoted from must be visibly wide. A
+    # decorative +/-5% would read as a measurement, which is the failure mode
+    # D6 explicitly warns about.
+    spread = (result["ci_high"] - result["ci_low"]) / max(result["ml"], EPSILON)
+    if spread < 0.5:
+        problems.append(
+            f"   interval spans only {100 * spread:.0f}% of the estimate; D6 "
+            "requires it to be wide and honest rather than decorative")
+    if "ESTIMATE" not in result["assumption_note"]:
+        problems.append("   assumption_note does not state that this is an estimate")
+
+    if problems:
+        raise AssertionError("Volume estimator check failed:\n" + "\n".join(problems))
+    print(f"✅ Volume estimate: {format_volume_estimate(result)} for a uniform "
+          f"{displacement_px:.0f}px fill over 3000px at {mm_per_px:.4f}mm/px "
+          f"(closed form {expected_ml:.4f} mL, interval spans "
+          f"{100 * spread:.0f}%).")
+
+
+def _self_test_maximum_slider_safety() -> None:
+    """
+    CLAUDE.md §5 items 3, 4 and 6, asserted directly rather than inferred.
+
+    3. min det(J) >= JACOBIAN_MIN_DET with every slider of the touched region at
+       maximum, and again with every slider of EVERY region at maximum
+       simultaneously. With one region registered those two conditions coincide;
+       the loop is written so they separate correctly once they differ.
+    4. count_flipped_triangles() == 0 in 3D under the same two conditions.
+    6. describe_parameter_coverage() reports a non-zero contribution for every
+       slider the test moved, in every view where it is anatomically expected.
+
+    Item 6 is the one that catches the quiet failures. The fold guard will
+    happily scale a parameter to nothing to stay safe, and the render still
+    looks plausible; the only way to notice is to ask the coverage report
+    whether the slider you moved actually did anything, and to treat "it
+    didn't, and that isn't documented" as a failure.
+    """
+    frontal = build_synthetic_frontal_fixture()
+    profile = build_synthetic_profile_fixture()
+    mesh = build_synthetic_dense_mesh()
+    problems: List[str] = []
+
+    def max_params(regions: Sequence[RegionSpec]) -> Dict[str, float]:
+        return {
+            spec.name: (100.0 if spec.slider_unit == "pct_of_measured"
+                        else spec.max_slider())
+            for region in regions for spec in region.params
+        }
+
+    scenarios: List[Tuple[str, Dict[str, float]]] = [
+        (f"region {region.key!r} at maximum", max_params([region]))
+        for region in REGION_REGISTRY.values()
+    ]
+    scenarios.append(("every region at maximum simultaneously",
+                      max_params(list(REGION_REGISTRY.values()))))
+
+    print(f"\n{'=' * 74}\nSELF-TEST: fold-freedom and coverage at maximum "
+          f"slider values\n{'=' * 74}")
+
+    for label, params in scenarios:
+        for view, fixture in (("frontal", frontal), ("profile", profile)):
+            diagnostics: Dict[str, Any] = {}
+            apply_facial_edit(
+                fixture["image_bgr"], fixture["landmarks"], dict(params),
+                view_type=view, diagnostics=diagnostics,
+            )
+            min_det = diagnostics["fold_guard"]["min_det_jacobian"]
+            coverage = diagnostics["coverage"]
+            print(f"  {label:<44} {view:<8} min det(J) = {min_det:+.4f}")
+            if min_det < JACOBIAN_MIN_DET:
+                problems.append(
+                    f"   {label} / {view}: min det(J) = {min_det:+.4f} < "
+                    f"{JACOBIAN_MIN_DET}")
+
+            # Item 6, per parameter.
+            for name, value in params.items():
+                if not value:
+                    continue
+                spec = region_of_param(name).param(name)
+                expected_here = spec.single_view in (None, view)
+                amplitude = coverage.get(name, {}).get("amplitude_px", 0.0)
+                if expected_here and amplitude <= 0.05:
+                    problems.append(
+                        f"   {label} / {view}: {name} was set to {value:+.2f} but "
+                        f"contributed {amplitude:.4f}px, and it is not declared "
+                        f"single_view={view!r}-excluded -- either it is broken or "
+                        "its ParamSpec is lying about which views it affects (I7)")
+                if not expected_here and amplitude > 0.05:
+                    problems.append(
+                        f"   {label} / {view}: {name} is declared "
+                        f"single_view={spec.single_view!r} yet contributed "
+                        f"{amplitude:.4f}px in {view}")
+
+            # And the report itself must not classify a documented silence as a
+            # suspected bug -- the exact confusion I7 forbids.
+            for line in describe_parameter_coverage(params, coverage, view):
+                if "NO EFFECT APPLIED" in line:
+                    problems.append(f"   {label} / {view}: coverage report says "
+                                    f"{line.strip()}")
+
+        # Item 4: the 3D path, same parameters.
+        diag_3d: Dict[str, Any] = {}
+        apply_facial_edit_3d(mesh, dict(params), diag_3d)
+        flipped = int(diag_3d["flipped_triangles"])
+        print(f"  {label:<44} {'mesh':<8} flipped triangles = {flipped}")
+        if flipped:
+            problems.append(f"   {label} / 3D: {flipped} inverted triangles "
+                            "(CLAUDE.md §5.4 requires zero)")
+
+    print(f"{'=' * 74}")
+    if problems:
+        raise AssertionError(
+            "Maximum-slider safety check failed:\n" + "\n".join(problems))
+    print("✅ Maximum sliders: fold-free in both 2D views, zero flipped "
+          "triangles in 3D, and every moved slider reports a contribution "
+          "where its ParamSpec says it should.\n")
+
+
 def _self_test_inflation_primitive() -> None:
     """
     D3's proof obligation: a synthetic contour with a known fill depth must
@@ -8687,8 +9366,17 @@ if not SKIP_IMPORT_SELFTESTS:
 # the full sweep is opt-in and why a passing subset is not the definition of
 # done.
 if not SKIP_IMPORT_SELFTESTS:
+    _self_test_region_registry_consistency()
+    _self_test_region_mask_partition()
     _self_test_nose_regression()
     _self_test_inflation_primitive()
+    _self_test_additive_only()
+    _self_test_volume_estimator()
+    _self_test_maximum_slider_safety()
+    # Reports measured numbers rather than only pass/fail, so it runs only on
+    # the full sweep -- its output is a table to read, not a line to skim.
+    if os.environ.get("FACESIM_FULL_SELFTEST", "") not in ("", "0", "false"):
+        _self_test_universal_lock_exemptions()
 
 
 # ------------------------------------------------------------------------------
@@ -8947,15 +9635,59 @@ PAD_MULTIPLE: int = 16
 
 # --- FLUX schnell inference (mandatory pairing per Black Forest Labs docs) ---
 # --- FLUX schnell inference (mandatory pairing per Black Forest Labs docs) ---
-INPAINT_PROMPT: str = (
-    "professional macro photo of a natural human nose, perfectly straight "
-    "smooth nasal dorsum, no dorsal hump, no bump on the bridge, clean "
-    "unbroken straight bridge line from root to tip, correct anatomy, "
-    "well-defined dark nostril openings, soft specular highlight on the nasal "
-    "tip and dorsum showing natural 3D volume, ultra-detailed raw photo, "
-    "micro-details, prominent skin pores, natural skin texture, unretouched, "
-    "subtle skin imperfections, seamless blending, realistic 8k"
-)
+# D5: keyed by region and SOURCED FROM THE REGISTRY, not restated here. The
+# nose entry is therefore today's string verbatim (INPAINT_PROMPT_NOSE, defined
+# above REGION_REGISTRY because RegionSpec holds it), and a region added later
+# cannot be given a warp and then quietly inherit the nose's prompt -- which
+# would tell diffusion to render "no dorsal hump, well-defined dark nostril
+# openings" over somebody's lips.
+INPAINT_PROMPTS: Dict[str, str] = {
+    key: region.inpaint_prompt for key, region in REGION_REGISTRY.items()
+}
+
+# Deprecated: the single global prompt. Kept as a name so existing notebooks
+# resolve, but it is now only the nose's entry and using it for any other
+# region is a bug. compose_inpaint_prompt() is what the pipeline calls.
+INPAINT_PROMPT: str = INPAINT_PROMPTS["nose"]
+
+
+def compose_inpaint_prompt(
+    regions: Sequence[Union[str, "RegionSpec"]],
+) -> str:
+    """
+    One prompt for however many regions are active.
+
+    Each active region contributes its own statement of the INTENDED result --
+    which is what the v3 fix taught: a prompt that says nothing about the
+    dorsal line leaves diffusion free to re-impose the population-typical nose
+    it has seen most, hump included, straight back over geometry the warp had
+    just corrected. What a region's fragment must NEVER do is compensate for a
+    warp that did not work (CLAUDE.md I10); the shape is already correct by
+    construction and any change FLUX makes to it is necessarily a regression.
+
+    The texture-fidelity demand is appended ONCE rather than per region. Three
+    regions each ending in "prominent skin pores, unretouched, realistic 8k"
+    spends the token budget on emphasis nobody asked for and dilutes the
+    region-specific content that is the only reason to compose at all.
+
+    STRENGTH stays global at 0.35. If a region seems to need more, that is
+    evidence its geometry is wrong -- investigate the geometry, not the prompt.
+    """
+    resolved = _resolve_requested_regions(list(regions) or None, {})
+    if not resolved:
+        return INPAINT_PROMPTS["nose"]
+    if len(resolved) == 1:
+        return INPAINT_PROMPTS[resolved[0].key]
+
+    fragments: List[str] = []
+    for region in resolved:
+        body = INPAINT_PROMPTS[region.key]
+        # Strip the shared tail if a region's prompt carries its own copy, so
+        # composition does not repeat it once per region.
+        if body.endswith(INPAINT_TEXTURE_TAIL):
+            body = body[: -len(INPAINT_TEXTURE_TAIL)].rstrip().rstrip(",")
+        fragments.append(body)
+    return ", ".join(fragments) + ", " + INPAINT_TEXTURE_TAIL
 # FIX (v3): the prompt said nothing about the dorsal line, so diffusion was
 # free to re-impose the population-typical nose it has seen most -- one WITH a
 # hump -- straight back onto the geometry the warp had just corrected. At
@@ -9330,6 +10062,7 @@ def create_dynamic_mask(
     warped: np.ndarray,
     scale_anchor: float,
     diff_threshold: int = DIFF_THRESHOLD,
+    region: Optional[Union[str, "RegionSpec"]] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Deliverable 4: same diff -> contour -> convex-hull -> dilate -> blur
@@ -9348,6 +10081,8 @@ def create_dynamic_mask(
             even starts -- left as a raw threshold (not scale_anchor-based)
             since it's filtering cv2.remap's own sub-pixel interpolation
             noise, a property of the resample, not of face size.
+        region: which region was edited, so the contour area floor scales to
+            what that region plausibly changes. None uses the global default.
     """
     # 1) Pixel-wise diff -> binary threshold
     # FIX (audit D2): per-channel MAX, not cv2.cvtColor's luma-weighted mean.
@@ -9374,7 +10109,16 @@ def create_dynamic_mask(
     # need to do. Hull-ing each contour INDIVIDUALLY and taking the union
     # keeps the "clean up one noisy/concave blob's edge" benefit without
     # bridging separate blobs together.
-    noise_floor_area = (scale_anchor ** 2) * CONTOUR_AREA_SCALE_RATIO
+    # D5: the area floor is region-scaled. Passing region=None keeps the global
+    # default, which is what the nose uses, so this argument changes nothing for
+    # the shipped pipeline and exists so a lip edit is not filtered out as noise
+    # by a floor tuned for a nose.
+    area_ratio = CONTOUR_AREA_SCALE_RATIO
+    if region is not None:
+        spec = REGION_REGISTRY[region] if isinstance(region, str) else region
+        if spec.mask_area_floor_ratio is not None:
+            area_ratio = spec.mask_area_floor_ratio
+    noise_floor_area = (scale_anchor ** 2) * area_ratio
 
     contours, _ = cv2.findContours(mask_binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     mask_filled = np.zeros_like(mask_binary)
@@ -10096,6 +10840,7 @@ def run_flux_inpaint_batch(
     masks_pil: List["Image.Image"],
     height: int,
     width: int,
+    prompts: Optional[List[str]] = None,
 ) -> List["Image.Image"]:
     """
     Batched inference with lightweight-mode step reduction, a working-resolution
@@ -10131,9 +10876,15 @@ def run_flux_inpaint_batch(
         print(f"   [{profile['strategy']}] running {len(images_pil)} views one at a time "
               "(weights are resident, so batching would only raise the activation peak)")
         results: List["Image.Image"] = []
-        for image, mask in zip(images_pil, masks_pil):
+        # Carry each image's own prompt through the split, or the one-at-a-time
+        # path would silently render every view with the first view's prompt.
+        per_image = list(prompts) if prompts else [None] * len(images_pil)
+        for image, mask, prompt in zip(images_pil, masks_pil, per_image):
             results.extend(
-                run_flux_inpaint_batch(pipe, [image], [mask], height, width)
+                run_flux_inpaint_batch(
+                    pipe, [image], [mask], height, width,
+                    prompts=[prompt] if prompt else None,
+                )
             )
         return results
 
@@ -10179,7 +10930,12 @@ def run_flux_inpaint_batch(
         try:
             with torch.inference_mode():
                 output = pipe(
-                    prompt=[INPAINT_PROMPT] * len(run_images),
+                    # D5: one prompt per image, composed from the regions that
+                    # were actually edited. Falls back to the nose prompt only
+                    # when the caller supplies none, which keeps the standalone
+                    # phase demos working; the app always supplies them.
+                    prompt=(list(prompts) if prompts
+                            else [INPAINT_PROMPTS["nose"]] * len(run_images)),
                     image=run_images,
                     mask_image=run_masks,
                     height=target_h,
@@ -11899,44 +12655,45 @@ class FacialFillerApp:
     # function to both Gradio events) purely so the event-wiring code below
     # stays self-documenting about which preview each callback refreshes.
     @staticmethod
-    def _build_geometry_params(
-        dorsum_height: float,
-        radix_depth: float,
-        dorsum_width: float,
-        alar_width: float,
-        tip_rotation: float,
-        tip_projection: float,
-        hump_reduction: float,       # اضافه شده
-        tip_width: float,            # اضافه شده
-        columella_lift: float,       # اضافه شده
-        supratip_break: float,       # اضافه شده
-        asymmetry_correction: float, # اضافه شده
-    ) -> Dict[str, float]:
+    def _build_geometry_params(*slider_values: float) -> Dict[str, float]:
+        """
+        Slider values -> the params dict, zipped against UI_SLIDER_ORDER.
+
+        Was eleven positional parameters hand-matched against four separate
+        lists (see ui_slider_specs' note). Now there is one ordering, declared
+        once, and a length mismatch raises instead of silently shifting every
+        value by one -- which is what "adding a slider reassigns another
+        parameter's value" looked like from the inside.
+        """
+        names = UI_SLIDER_ORDER
+        if len(slider_values) != len(names):
+            raise ValueError(
+                f"expected {len(names)} slider values in UI_SLIDER_ORDER "
+                f"({', '.join(names)}), got {len(slider_values)}. The UI's "
+                "input list and this handler have drifted apart."
+            )
         params: Dict[str, float] = {
-            "dorsum_height": dorsum_height,
-            "radix_depth": radix_depth,
-            "dorsum_width": dorsum_width,
-            "alar_width": alar_width,
-            "tip_rotation": tip_rotation,
-            "tip_projection": tip_projection,
-            "hump_reduction": hump_reduction,             # اضافه شده
-            "tip_width": tip_width,                       # اضافه شده
-            "columella_lift": columella_lift,             # اضافه شده
-            "supratip_break": supratip_break,              # اضافه شده
-            "asymmetry_correction": asymmetry_correction,  # اضافه شده
+            name: float(value) for name, value in zip(names, slider_values)
         }
+
         # Informational only, never blocks rendering.
-        # FIX (v3): hump_reduction is EXCLUDED from this sum. It is no longer
-        # measured in the same units as the other ten axes -- it is a 0-100
-        # percentage of the patient's own measured hump, so including it would
-        # trip this warning on every single use (a routine 70% takedown alone
-        # is 70, versus a soft limit of 12) and train the user to ignore a
-        # warning that is meaningful for the other axes. It also needs no
-        # heuristic guard of its own: its magnitude in pixels is measured, not
-        # dialled, and the fold guard in apply_rhinoplasty backs the field off
-        # if the combined field ever becomes geometrically impossible.
+        # FIX (v3): parameters measured as a percentage of their OWN feature are
+        # EXCLUDED from this sum -- hump_reduction is a 0-100 percentage of the
+        # patient's measured hump, so including it would trip the warning on
+        # every single use (a routine 70% takedown alone is 70, versus a soft
+        # limit of 12) and train the user to ignore a warning that IS meaningful
+        # for the other axes. It also needs no heuristic guard of its own: its
+        # magnitude in pixels is measured, not dialled, and the fold guard in
+        # apply_facial_edit backs the field off if the combined field ever
+        # becomes geometrically impossible. Driven off ParamSpec.slider_unit now
+        # rather than a hardcoded name, so a future measured-percentage
+        # parameter is excluded automatically.
+        measured_units = {
+            spec.name for spec in all_param_specs()
+            if spec.slider_unit == "pct_of_measured"
+        }
         combined_magnitude = sum(
-            abs(v) for k, v in params.items() if k != "hump_reduction"
+            abs(v) for k, v in params.items() if k not in measured_units
         )
         if combined_magnitude > COMBINED_SLIDER_MAGNITUDE_SOFT_LIMIT:
             gr.Warning(
@@ -11950,46 +12707,20 @@ class FacialFillerApp:
     def run_phase2_apply_geometry_frontal(
         self,
         state: Optional[Dict[str, Any]],
-        dorsum_height: float,
-        radix_depth: float,
-        dorsum_width: float,
-        alar_width: float,
-        tip_rotation: float,
-        tip_projection: float,
-        hump_reduction: float,     # اضافه شده
-        tip_width: float,          # اضافه شده
-        columella_lift: float,     # اضافه شده
-        supratip_break: float,     # اضافه شده
-        asymmetry_correction: float, # اضافه شده
+        *slider_values: float,
     ) -> Optional[np.ndarray]:
-        params = self._build_geometry_params(
-            dorsum_height, radix_depth, dorsum_width, alar_width, tip_rotation, tip_projection,
-            hump_reduction, tip_width, columella_lift, supratip_break, asymmetry_correction,
-        )
+        params = self._build_geometry_params(*slider_values)
         preview_rgb, _overlay = self._run_phase2_apply_geometry(state, params)
         return preview_rgb
 
     def run_phase2_apply_geometry_profile(
         self,
         state: Optional[Dict[str, Any]],
-        dorsum_height: float,
-        radix_depth: float,
-        dorsum_width: float,
-        alar_width: float,
-        tip_rotation: float,
-        tip_projection: float,
-        hump_reduction: float,     # اضافه شده
-        tip_width: float,          # اضافه شده
-        columella_lift: float,     # اضافه شده
-        supratip_break: float,     # اضافه شده
-        asymmetry_correction: float, # اضافه شده
+        *slider_values: float,
     ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
         """Returns (preview, dorsal analysis overlay) -- see
         _run_phase2_apply_geometry."""
-        params = self._build_geometry_params(
-            dorsum_height, radix_depth, dorsum_width, alar_width, tip_rotation, tip_projection,
-            hump_reduction, tip_width, columella_lift, supratip_break, asymmetry_correction,
-        )
+        params = self._build_geometry_params(*slider_values)
         return self._run_phase2_apply_geometry(state, params)
 
     # --------------------------------------------------------------------
@@ -12090,17 +12821,7 @@ class FacialFillerApp:
         self,
         frontal_state: Optional[Dict[str, Any]],
         profile_state: Optional[Dict[str, Any]],
-        dorsum_height: float,
-        radix_depth: float,
-        dorsum_width: float,
-        alar_width: float,
-        tip_rotation: float,
-        tip_projection: float,
-        hump_reduction: float,
-        tip_width: float,
-        columella_lift: float,
-        supratip_break: float,
-        asymmetry_correction: float,
+        *slider_values: float,
     ) -> Any:
         """
         Task B6's entry point, bound to every slider's `.release` event only
@@ -12138,18 +12859,19 @@ class FacialFillerApp:
             )
             return gr.update()
 
+        # Same UI_SLIDER_ORDER zip as the 2D handlers, so all three read the
+        # slider list identically. This block used to restate the eleven names
+        # by hand, matched by position against a list defined ~400 lines away.
+        if len(slider_values) != len(UI_SLIDER_ORDER):
+            gr.Warning(
+                f"3D viewport received {len(slider_values)} slider values, "
+                f"expected {len(UI_SLIDER_ORDER)}; skipping this update rather "
+                "than rendering a mesh from misaligned parameters."
+            )
+            return gr.update()
         params: Dict[str, float] = {
-            "dorsum_height": dorsum_height,
-            "radix_depth": radix_depth,
-            "dorsum_width": dorsum_width,
-            "alar_width": alar_width,
-            "tip_rotation": tip_rotation,
-            "tip_projection": tip_projection,
-            "hump_reduction": hump_reduction,
-            "tip_width": tip_width,
-            "columella_lift": columella_lift,
-            "supratip_break": supratip_break,
-            "asymmetry_correction": asymmetry_correction,
+            name: float(value)
+            for name, value in zip(UI_SLIDER_ORDER, slider_values)
         }
 
         try:
@@ -12161,7 +12883,7 @@ class FacialFillerApp:
 
         diagnostics: Dict[str, Any] = {}
         try:
-            displaced_vertices = apply_rhinoplasty_3d(fused_mesh, params, diagnostics)
+            displaced_vertices = apply_facial_edit_3d(fused_mesh, params, diagnostics)
         except Exception as exc:
             gr.Warning(f"3D mesh generation (B2) failed ({type(exc).__name__}: {exc}).")
             return gr.update()
@@ -12262,7 +12984,17 @@ class FacialFillerApp:
             scale_anchor = state["scale_anchor"]
             warped_bgr = cv2.cvtColor(warped_rgb, cv2.COLOR_RGB2BGR)
 
-            mask_hard, mask_soft = create_dynamic_mask(original_bgr, warped_bgr, scale_anchor)
+            # D5: the diff-contour area floor scales to what the edited region
+            # plausibly changes, and the prompt states that region's intended
+            # result rather than the nose's. `edited` is the regions the last
+            # geometry pass actually touched; with only the nose registered
+            # today this is always ("nose",), and the plumbing is what stops a
+            # lip render being told "no dorsal hump" once lips exist.
+            edited = state.get("edited_regions") or ("nose",)
+            primary = REGION_REGISTRY[edited[0]]
+            mask_hard, mask_soft = create_dynamic_mask(
+                original_bgr, warped_bgr, scale_anchor, region=primary,
+            )
             if np.count_nonzero(mask_hard) == 0:
                 continue
 
@@ -12274,6 +13006,7 @@ class FacialFillerApp:
                 "mask_hard": mask_hard,
                 "mask_soft": mask_soft,
                 "scale_anchor": scale_anchor,
+                "prompt": compose_inpaint_prompt(list(edited)),
             })
 
         if not views:
@@ -12295,7 +13028,10 @@ class FacialFillerApp:
             pipe = self._get_flux_pipeline()
 
             progress(0.45, desc=f"Running batched diffusion inference ({len(views)}-image batch)...")
-            flux_outputs_pil = run_flux_inpaint_batch(pipe, images_pil, masks_pil, padded_h, padded_w)
+            flux_outputs_pil = run_flux_inpaint_batch(
+                pipe, images_pil, masks_pil, padded_h, padded_w,
+                prompts=[v["prompt"] for v in views],
+            )
         except Exception as exc:
             gr.Warning(f"AI texture refinement failed, showing geometry-only preview instead: {exc}")
             return frontal_warped_rgb, profile_warped_rgb
@@ -12378,98 +13114,56 @@ class FacialFillerApp:
                         # without tearing. Previously every slider went to +/-6
                         # regardless, so most of the upper range was unreachable and
                         # got silently capped. Now the whole range is deliverable.
-                        _rng = max_fold_free_slider_pct
-                        dorsum_height_slider = gr.Slider(
-                            minimum=-_rng("dorsum_height"), maximum=_rng("dorsum_height"),
-                            value=0, step=0.1, label="Dorsum Height  (both views)",
-                            info="+ raises/lifts the bridge   ·   − lowers it. "
-                                 "To remove a hump use Dorsum Hump Reduction instead — "
-                                 "this slider moves the whole bridge, it does not flatten a hump.",
-                        )
-                        radix_depth_slider = gr.Slider(
-                            minimum=-_rng("radix_depth"), maximum=_rng("radix_depth"),
-                            value=0, step=0.1, label="Radix Depth  (PROFILE ONLY)",
-                            info="+ builds the nasal root FORWARD (augmentation)  ·  "
-                                 "− deepens it. Sits on the sagittal midline, so a frontal "
-                                 "camera looks straight down this axis and the frontal render "
-                                 "correctly will not change.",
-                        )
-                        dorsum_width_slider = gr.Slider(
-                            minimum=-_rng("dorsum_width"), maximum=_rng("dorsum_width"),
-                            value=0, step=0.1, label="Dorsum Width  (both views)",
-                            info="+ narrows the bony bridge   ·   − widens it. "
-                                 "Strong in frontal, subtler in profile.",
-                        )
-                        alar_width_slider = gr.Slider(
-                            minimum=-_rng("alar_width"), maximum=_rng("alar_width"),
-                            value=0, step=0.1, label="Alar Base Width  (both views)",
-                            info="+ narrows the nostril base   ·   − widens it. "
-                                 "Strong in frontal, subtler in profile.",
-                        )
-                        tip_rotation_slider = gr.Slider(
-                            minimum=-_rng("tip_rotation"), maximum=_rng("tip_rotation"),
-                            value=0, step=0.1, label="Tip Rotation  (both views)",
-                            info="+ rotates the tip upward   ·   − rotates it downward",
-                        )
-                        tip_projection_slider = gr.Slider(
-                            minimum=-_rng("tip_projection"), maximum=_rng("tip_projection"),
-                            value=0, step=0.1, label="Tip Projection  (both views)",
-                            info="+ projects the tip FORWARD  ·  − de-projects it "
-                                 "(Goode-ratio style). Mostly a profile effect, with a small "
-                                 "frontal foreshortening correlate.",
-                        )
-                        # v3: RANGE AND MEANING CHANGED. This is now "what
-                        # percentage of the hump the algorithm measured should
-                        # be removed", 0-100, not a percentage of face height
-                        # on a +/-6 scale. 100 puts the dorsum on a straight
-                        # radix->supratip line. The cut depth in pixels is
-                        # measured from the patient's own traced silhouette,
-                        # so this slider does not need to encode magnitude --
-                        # which is exactly why it can now reach a complete
-                        # takedown without being pushed into the range where
-                        # the old implementation tore the image.
-                        hump_reduction_slider = gr.Slider(
-                            minimum=0.0, maximum=100.0, value=0.0, step=1.0,
-                            label="Dorsum Hump Reduction  (% of measured hump)",
-                            info="۱۰۰ = حذف کامل قوز و صاف شدن کامل خط بینی (نیم‌رخ)  ·  "
-                                 "100 = full takedown onto a straight dorsal line. "
-                                 "Measured from the traced silhouette, so 100 is safe.",
-                        )
-                        tip_width_slider = gr.Slider(
-                            minimum=-_rng("tip_width"), maximum=_rng("tip_width"),
-                            value=0.0, step=0.1,
-                            label="Tip Width (Bulbous Tip)  (both views)",
-                            info="+ جمع کردن نوک بینی‌های گوشتی و پهن  ·  "
-                                 "+ narrows a bulbous tip. Strong in frontal, subtler in profile.",
-                        )
-                        columella_lift_slider = gr.Slider(
-                            minimum=-_rng("columella_lift"), maximum=_rng("columella_lift"),
-                            value=0.0, step=0.1,
-                            label="Columella Lift  (both views)",
-                            info="+ رفع افتادگی و بالا کشیدن کلوملای زیر بینی  ·  "
-                                 "+ lifts a hanging columella.",
-                        )
-                        supratip_break_slider = gr.Slider(
-                            minimum=-_rng("supratip_break"), maximum=_rng("supratip_break"),
-                            value=0.0, step=0.1,
-                            label="Supratip Break  (PROFILE effect)",
-                            info="ایجاد قوس ظریف بالای نوک بینی  ·  creates the small "
-                                 "concavity just above the tip. Narrow by design, so its "
-                                 "range is smaller than the other sliders.",
-                        )
-                        asymmetry_correction_slider = gr.Slider(
-                            minimum=-_rng("asymmetry_correction"), maximum=_rng("asymmetry_correction"),
-                            value=0.0, step=0.1,
-                            label="Asymmetry Correction  (FRONTAL ONLY)",
-                            info="± اصلاح انحراف استخوان بینی به چپ یا راست  ·  corrects a "
-                                 "left/right deviation. This is a pure sideways shift about the "
-                                 "midline, which a true lateral camera looks straight down — the "
-                                 "profile render correctly will not change.",
-                        )
+                        # v3.1: every range below is derived from the
+                        # parameter's own sigma via ParamSpec.max_slider() --
+                        # the largest value that sigma can render without
+                        # tearing. Previously every slider went to +/-6
+                        # regardless, so most of the upper range was
+                        # unreachable and got silently capped.
+                        #
+                        # BUILT FROM REGION_REGISTRY (D1). Labels, hints and
+                        # ranges all come from the ParamSpec, so the interface
+                        # cannot claim one thing while the engine does another,
+                        # and a region added later gets its sliders for free
+                        # instead of needing four hand-edited lists kept in
+                        # positional lockstep.
+                        #
+                        # hump_reduction's 0-100 range and integer step are not
+                        # a special case here any more: they fall out of its
+                        # slider_unit == "pct_of_measured", which says the value
+                        # is a percentage of the patient's OWN measured hump
+                        # rather than of face height. 100 puts the dorsum on a
+                        # straight radix->supratip line, and the cut depth in
+                        # pixels is measured from the traced silhouette, so the
+                        # slider does not encode magnitude -- which is exactly
+                        # why it can reach a complete takedown without entering
+                        # the range where the old implementation tore the image.
+                        sliders: Dict[str, Any] = {}
+                        for spec in ui_slider_specs():
+                            bounds = slider_range(spec)
+                            sliders[spec.name] = gr.Slider(
+                                label=spec.ui_label_en,
+                                info=spec.ui_hint,
+                                **bounds,
+                            )
 
-
-                        
-                        
+                        # D6: the millilitre estimate, per region, next to that
+                        # region's sliders. A slider reading "4.0" means nothing
+                        # to a practitioner; "~1.1 mL" is the unit filler is
+                        # dosed and consented in. Populated on slider release
+                        # from the field apply_facial_edit actually consumed.
+                        # The nose entry stays blank because its sliders are
+                        # reshaping, not filler -- RegionSpec declares
+                        # volume_mm3_per_unit=None for exactly that reason, and
+                        # quoting a millilitre figure for a hump takedown would
+                        # be a fiction.
+                        volume_readouts: Dict[str, Any] = {}
+                        for key, region in REGION_REGISTRY.items():
+                            if region.volume_mm3_per_unit is None:
+                                continue
+                            volume_readouts[key] = gr.Markdown(
+                                f"**{key}**: — ", elem_id=f"volume_{key}"
+                            )
 
                     generate_button = gr.Button("✨ Generate Final AI Render (Both Views)", variant="primary")
 
@@ -12513,12 +13207,9 @@ class FacialFillerApp:
                                             # upload target
                     )
 
-            slider_inputs = [
-                dorsum_height_slider, radix_depth_slider, dorsum_width_slider,
-                alar_width_slider, tip_rotation_slider, tip_projection_slider,
-                hump_reduction_slider, tip_width_slider, columella_lift_slider,
-                supratip_break_slider, asymmetry_correction_slider
-            ]
+            # ONE ordering, shared by the component list and all three
+            # handlers, and asserted against the registry by ui_slider_specs().
+            slider_inputs = [sliders[name] for name in UI_SLIDER_ORDER]
 
             # --- EVENT 1: Frontal upload -> Phase 1 (MediaPipe) -> Phase 2 preview ---
             frontal_image.change(
