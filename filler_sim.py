@@ -3312,6 +3312,16 @@ class ParamSpec:
                                               # hump buffer the fold guard
                                               # spends last
     slider_unit: str = "pct_scale_anchor"     # hump_reduction is "pct_of_measured"
+    contour_builder: Optional[str] = None     # _CONTOUR_FIELD_BUILDERS key, for
+                                              # mechanism == "contour_normal"
+    mesh_order: Optional[int] = None           # accumulation order in the 3D path.
+                                               # DECLARED, not inherited from
+                                               # registry order, because the 3D
+                                               # accumulator sums into one vertex
+                                               # array and float addition is not
+                                               # associative -- the nose's 3D order
+                                               # differs from its 2D order and both
+                                               # have to be preserved exactly.
     abs_value: bool = False                   # hump_reduction ignores sign
     mesh_anchor: Optional[MeshAnchor] = None
 
@@ -4448,6 +4458,7 @@ NOSE_REGION = RegionSpec(
     params=(
         ParamSpec(
             name="tip_rotation",
+            mesh_order=10,   # 3D accumulation slot -- see ParamSpec.mesh_order
             kinematics=(0.0, +1.0, -0.35),
             sigma_ratio=SIGMA_WIDENING["tip_rotation"],
             mechanism="gaussian", additive_only=False, single_view=None,
@@ -4458,6 +4469,7 @@ NOSE_REGION = RegionSpec(
         ),
         ParamSpec(
             name="dorsum_height",
+            mesh_order=30,   # 3D accumulation slot -- see ParamSpec.mesh_order
             kinematics=(0.0, +1.0, +0.15),
             sigma_ratio=SIGMA_WIDENING["dorsum_height"],
             mechanism="gaussian", additive_only=False, single_view=None,
@@ -4473,6 +4485,7 @@ NOSE_REGION = RegionSpec(
         ),
         ParamSpec(
             name="radix_depth",
+            mesh_order=40,   # 3D accumulation slot -- see ParamSpec.mesh_order
             kinematics=(0.0, 0.0, +1.0),
             sigma_ratio=SIGMA_WIDENING["radix_depth"],
             mechanism="gaussian", additive_only=False, single_view="profile",
@@ -4491,6 +4504,7 @@ NOSE_REGION = RegionSpec(
         ),
         ParamSpec(
             name="dorsum_width",
+            mesh_order=70,   # 3D accumulation slot -- see ParamSpec.mesh_order
             kinematics=(+1.0, 0.0, +BILATERAL_PROFILE_CORRELATE),
             sigma_ratio=SIGMA_WIDENING["dorsum_width"],
             mechanism="bilateral", additive_only=False, single_view=None,
@@ -4504,6 +4518,7 @@ NOSE_REGION = RegionSpec(
         ),
         ParamSpec(
             name="alar_width",
+            mesh_order=80,   # 3D accumulation slot -- see ParamSpec.mesh_order
             kinematics=(+1.0, 0.0, +BILATERAL_PROFILE_CORRELATE),
             sigma_ratio=SIGMA_WIDENING["alar_width"],
             mechanism="bilateral", additive_only=False, single_view=None,
@@ -4516,6 +4531,7 @@ NOSE_REGION = RegionSpec(
         ),
         ParamSpec(
             name="tip_projection",
+            mesh_order=20,   # 3D accumulation slot -- see ParamSpec.mesh_order
             kinematics=(+0.15, +0.15, +1.0),
             sigma_ratio=SIGMA_WIDENING["tip_projection"],
             mechanism="gaussian", additive_only=False, single_view=None,
@@ -4528,6 +4544,8 @@ NOSE_REGION = RegionSpec(
         ),
         ParamSpec(
             name="hump_reduction",
+            mesh_order=110,   # 3D accumulation slot -- see ParamSpec.mesh_order
+            contour_builder="dorsal_hump_cut",
             kinematics=(0.0, -0.20, -1.0),
             sigma_ratio=SIGMA_WIDENING.get("hump_reduction", 0.0),
             # SILHOUETTE-DRIVEN, NOT KINEMATIC. This is the exception
@@ -4554,6 +4572,7 @@ NOSE_REGION = RegionSpec(
         ),
         ParamSpec(
             name="tip_width",
+            mesh_order=90,   # 3D accumulation slot -- see ParamSpec.mesh_order
             kinematics=(+1.0, 0.0, +BILATERAL_PROFILE_CORRELATE),
             sigma_ratio=SIGMA_WIDENING["tip_width"],
             mechanism="bilateral", additive_only=False, single_view=None,
@@ -4566,6 +4585,7 @@ NOSE_REGION = RegionSpec(
         ),
         ParamSpec(
             name="columella_lift",
+            mesh_order=50,   # 3D accumulation slot -- see ParamSpec.mesh_order
             kinematics=(0.0, +1.0, -0.10),
             sigma_ratio=SIGMA_WIDENING["columella_lift"],
             mechanism="gaussian", additive_only=False, single_view=None,
@@ -4578,6 +4598,7 @@ NOSE_REGION = RegionSpec(
         ),
         ParamSpec(
             name="supratip_break",
+            mesh_order=60,   # 3D accumulation slot -- see ParamSpec.mesh_order
             kinematics=(0.0, +0.05, -1.0),
             sigma_ratio=SIGMA_WIDENING["supratip_break"],
             mechanism="gaussian", additive_only=False,
@@ -4601,6 +4622,7 @@ NOSE_REGION = RegionSpec(
         ),
         ParamSpec(
             name="asymmetry_correction",
+            mesh_order=100,   # 3D accumulation slot -- see ParamSpec.mesh_order
             kinematics=(+1.0, 0.0, 0.0),
             sigma_ratio=SIGMA_WIDENING["asymmetry_correction"],
             mechanism="gaussian", additive_only=False, single_view="frontal",
@@ -4792,6 +4814,103 @@ def _accumulate_gaussian_param_2d(
     return total_dx, total_dy
 
 
+def _build_dorsal_hump_cut_field(
+    spec: "ParamSpec",
+    region: "RegionSpec",
+    image: np.ndarray,
+    landmarks: Sequence[Tuple[float, float]],
+    params: Dict[str, float],
+    value: float,
+    scale_anchor: float,
+    view_type: str,
+    facing_sign: float,
+    x_grid: np.ndarray,
+    y_grid: np.ndarray,
+    coverage: Optional[Dict[str, Dict[str, float]]],
+    diagnostics: Optional[Dict[str, Any]],
+    region_dx: np.ndarray,
+    region_dy: np.ndarray,
+    protected_dx: np.ndarray,
+    protected_dy: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    hump_reduction's field. Lifted VERBATIM out of _accumulate_region_2d's
+    contour_normal branch when that branch became a builder registry -- same
+    calls, same order, same arithmetic, so the nose stays bit-identical.
+
+    SEMANTIC NOTE, unchanged: `hump_reduction` is PERCENT OF THE MEASURED HUMP
+    TO REMOVE (0-100), not a percentage of scale_anchor, and its sign is ignored
+    -- it only ever removes convexity. Use dorsum_height to ADD dorsal
+    projection, or liquid_rhino's hump_camouflage to fill around a hump instead
+    of cutting it.
+
+    This is the file's one SUBTRACTIVE contour parameter. Every filler contour
+    parameter is additive and goes through build_inflation_field instead.
+    """
+    reduction_fraction = min(value / 100.0, 1.0)
+    if view_type != "frontal":
+        dorsal_diag: Dict[str, Any] = {}
+        protected_dx, protected_dy = build_dorsal_reduction_field(
+            image_bgr=image,
+            landmarks=landmarks,
+            bridge_indices=list(
+                region.param("dorsum_height").anchor.indices(view_type)
+            ),
+            radix_idx=region.param("radix_depth").anchor.indices(view_type)[0],
+            tip_idx=region.param("tip_rotation").anchor.indices(view_type)[0],
+            supratip_landmark_idx=_resolve_anchor_token(("dorsum_bridge", -1)),
+            scale_anchor=scale_anchor,
+            reduction=reduction_fraction,
+            facing_sign=facing_sign,
+            diagnostics=dorsal_diag,
+        )
+        _record_coverage(
+            coverage, spec.name, float(dorsal_diag.get("max_cut_px", 0.0)), 0.0,
+        )
+        if diagnostics is not None:
+            diagnostics["dorsal"] = dorsal_diag
+    elif HUMP_FRONTAL_NARROWING_RATIO > 0.0:
+        # Frontal correlate: taking a hump down opens the bony roof, which
+        # osteotomies close -- so the dorsal aesthetic lines read slightly
+        # narrower from the front. A real effect, and small; the profile view is
+        # where this parameter does its work.
+        pinch = region.param("dorsum_width")
+        sigma = pinch.sigma_ratio * scale_anchor
+        a_px = _gradient_safe_amplitude(
+            HUMP_FRONTAL_NARROWING_RATIO * reduction_fraction * scale_anchor,
+            sigma, "hump_reduction (frontal narrowing)",
+        )
+        _record_coverage(coverage, spec.name, a_px, 0.0)
+        region_dx = _accumulate_pinch(
+            region_dx, landmarks, pinch.frontal_pair[0], pinch.frontal_pair[1],
+            a_px, sigma, x_grid, y_grid,
+        )
+    return region_dx, region_dy, protected_dx, protected_dy
+
+
+def _build_dorsal_hump_cut_mesh(
+    spec: "ParamSpec",
+    vertices: np.ndarray,
+    kvi: np.ndarray,
+    frame: Dict[str, Any],
+    value: float,
+    coverage: Dict[str, Dict[str, float]],
+    dorsal_diagnostics: Dict[str, Any],
+    displacement: np.ndarray,
+) -> np.ndarray:
+    """hump_reduction on the dense mesh. Lifted verbatim from
+    apply_facial_edit_3d's hardcoded tail; reads the dorsal curve off mesh
+    geometry (extract_midsagittal_dorsal_curve) rather than tracing image
+    pixels, which is why it is a separate builder from the 2D one."""
+    displacement = displacement + build_dorsal_reduction_field_3d(
+        vertices, kvi, frame, min(value / 100.0, 1.0), dorsal_diagnostics
+    )
+    _record_coverage(
+        coverage, spec.name, float(dorsal_diagnostics.get("max_cut", 0.0)), 0.0
+    )
+    return displacement
+
+
 def _accumulate_region_2d(
     region: "RegionSpec",
     image: np.ndarray,
@@ -4850,61 +4969,26 @@ def _accumulate_region_2d(
             )
 
         elif spec.mechanism == "contour_normal":
-            # SILHOUETTE-DRIVEN, SO IT DOES NOT FIT THE LOOP -- and that is the
-            # documented exception, not an oversight. CLAUDE.md I6 names
-            # hump_reduction explicitly: it bypasses _kinematic_strength and is
-            # applied along traced-silhouette normals, measured from the
-            # patient's own pixels rather than dialled in face-height units. It
-            # keeps its special-cased call for the same reason KINEMATIC_MAP
-            # keeps its not-consumed entry (audit note B5). A future
-            # silhouette-driven parameter (hump_camouflage) follows this
-            # pattern and must carry this comment.
-            #
-            # SEMANTIC NOTE, unchanged: `hump_reduction` is PERCENT OF THE
-            # MEASURED HUMP TO REMOVE (0-100), not a percentage of
-            # scale_anchor, and its sign is ignored -- it only ever removes
-            # convexity. Use dorsum_height to ADD dorsal projection.
-            reduction_fraction = min(value / 100.0, 1.0)
-            if not is_frontal:
-                dorsal_diag: Dict[str, Any] = {}
-                anchors = region.mesh_anchors
-                protected_dx, protected_dy = build_dorsal_reduction_field(
-                    image_bgr=image,
-                    landmarks=landmarks,
-                    bridge_indices=list(
-                        region.param("dorsum_height").anchor.indices(view_type)
-                    ),
-                    radix_idx=region.param("radix_depth").anchor.indices(view_type)[0],
-                    tip_idx=region.param("tip_rotation").anchor.indices(view_type)[0],
-                    supratip_landmark_idx=_resolve_anchor_token(("dorsum_bridge", -1)),
-                    scale_anchor=scale_anchor,
-                    reduction=reduction_fraction,
-                    facing_sign=facing_sign,
-                    diagnostics=dorsal_diag,
+            # SILHOUETTE/CONTOUR-DRIVEN, so it does not fit the Gaussian loop --
+            # and that is the documented exception, not an oversight. CLAUDE.md I6
+            # names hump_reduction explicitly: it bypasses _kinematic_strength and
+            # is applied along traced-silhouette normals, measured from the
+            # patient's own pixels rather than dialled in face-height units. Every
+            # contour-driven parameter follows that pattern, so instead of one
+            # hardcoded special case there is now a named builder per contour
+            # family, each of which must carry this same comment.
+            builder = _CONTOUR_FIELD_BUILDERS.get(spec.contour_builder or "")
+            if builder is None:
+                raise ValueError(
+                    f"{spec.name!r} declares mechanism 'contour_normal' but "
+                    f"contour_builder={spec.contour_builder!r} is not in "
+                    f"_CONTOUR_FIELD_BUILDERS ({sorted(_CONTOUR_FIELD_BUILDERS)})."
                 )
-                _record_coverage(
-                    coverage, spec.name,
-                    float(dorsal_diag.get("max_cut_px", 0.0)), 0.0,
-                )
-                if diagnostics is not None:
-                    diagnostics["dorsal"] = dorsal_diag
-            elif HUMP_FRONTAL_NARROWING_RATIO > 0.0:
-                # Frontal correlate: taking a hump down opens the bony roof,
-                # which osteotomies close -- so the dorsal aesthetic lines read
-                # slightly narrower from the front. A real effect, and small;
-                # the profile view is where this parameter does its work.
-                pinch = region.param("dorsum_width")
-                sigma = pinch.sigma_ratio * scale_anchor
-                a_px = _gradient_safe_amplitude(
-                    HUMP_FRONTAL_NARROWING_RATIO * reduction_fraction * scale_anchor,
-                    sigma, "hump_reduction (frontal narrowing)",
-                )
-                _record_coverage(coverage, spec.name, a_px, 0.0)
-                region_dx = _accumulate_pinch(
-                    region_dx, landmarks,
-                    pinch.frontal_pair[0], pinch.frontal_pair[1],
-                    a_px, sigma, x_grid, y_grid,
-                )
+            region_dx, region_dy, protected_dx, protected_dy = builder(
+                spec, region, image, landmarks, params, value, scale_anchor,
+                view_type, facing_sign, x_grid, y_grid, coverage, diagnostics,
+                region_dx, region_dy, protected_dx, protected_dy,
+            )
 
         elif spec.mechanism in ("photometric", "derived"):
             # No geometric contribution by definition. Declared mechanisms so
@@ -4919,6 +5003,22 @@ def _accumulate_region_2d(
             )
 
     return region_dx, region_dy, protected_dx, protected_dy
+
+
+# Contour-driven field builders, one per contour family. A named registry rather
+# than a chain of `if spec.name == ...` branches, so adding a filler contour
+# parameter does not mean editing the dispatcher.
+_CONTOUR_FIELD_BUILDERS: Dict[str, Callable[..., Any]] = {
+    "dorsal_hump_cut": _build_dorsal_hump_cut_field,
+}
+
+# The 3D counterparts. Kept as a SEPARATE registry rather than a field on the
+# same entry because the two pipelines derive their contour from different
+# sources -- the 2D one traces image pixels, the 3D one reads mesh geometry --
+# and a single entry would suggest they are the same computation.
+_MESH_CONTOUR_BUILDERS: Dict[str, Callable[..., Any]] = {
+    "dorsal_hump_cut": _build_dorsal_hump_cut_mesh,
+}
 
 
 def apply_facial_edit(
@@ -6380,81 +6480,106 @@ def apply_facial_edit_3d(
     def anchor(landmark_key: str) -> np.ndarray:
         return vertices[kvi[PROFILE_LANDMARK_MAP[landmark_key]]]
 
-    # --- single-anchor parameters -----------------------------------------
-    # radix_depth is included here and is NOT a special case any more: it was
-    # "frontal-invisible" only because a frontal CAMERA looks down the axis it
-    # moves along. The mesh has that axis, so in 3D it behaves like any other.
-    for param, landmark_key in (
-        ("tip_rotation", "nose_tip"),
-        ("tip_projection", "nose_tip"),
-        ("dorsum_height", "dorsum_bridge_mid"),
-        ("radix_depth", "radix"),
-        ("columella_lift", "columella_base"),
-        ("supratip_break", "supratip"),
-    ):
-        value = float(params.get(param, 0.0))
-        if not value:
-            continue
-        if landmark_key == "dorsum_bridge_mid":
-            anchor_xyz = vertices[kvi[PROFILE_LANDMARK_MAP["dorsum_bridge"][1]]]
-        elif landmark_key == "supratip":
-            supratip_idx = PROFILE_LANDMARK_MAP["dorsum_bridge"][-1]
-            anchor_xyz = _lerp_point_3d(
-                vertices[kvi[supratip_idx]], anchor("nose_tip"), SUPRATIP_BREAK_BLEND_T
-            )
-        else:
-            anchor_xyz = anchor(landmark_key)
-        displacement = _accumulate_single_anchor_3d(
-            displacement, vertices, frame, param, value, anchor_xyz, coverage
-        )
-
-    # --- bilateral parameters ---------------------------------------------
-    for param, landmark_key in (
-        ("dorsum_width", "dorsum_bridge_mid"),
-        ("alar_width", "alar_base"),
-        ("tip_width", "nose_tip"),
-    ):
-        value = float(params.get(param, 0.0))
-        if not value:
-            continue
-        anchor_xyz = (
-            vertices[kvi[PROFILE_LANDMARK_MAP["dorsum_bridge"][1]]]
-            if landmark_key == "dorsum_bridge_mid" else anchor(landmark_key)
-        )
-        displacement = _accumulate_bilateral_3d(
-            displacement, vertices, frame, param, value, anchor_xyz, kvi, coverage
-        )
-
-    # --- asymmetry_correction ---------------------------------------------
-    # FIX (audit B4). This used to run along frame["lateral"] and print a
-    # "direction is a coin flip, verify against a render" warning. Both were
-    # wrong. frame["lateral"]'s sign is chosen to keep the frame right-handed in
-    # whatever coordinate system the vertices arrived in -- on anything that came
-    # through project_canonical_to_view that means it points at the patient's
-    # RIGHT, so the correction came out MIRRORED relative to the 2D frontal
-    # preview, deterministically rather than randomly. The direction was never
-    # undetermined: the BFM has fixed topology, so kvi[KP68_LEFT_EYE_INNER] names
-    # the subject's left inner canthus no matter what the camera saw. That is
-    # what frame["subject_left"] resolves, and running along it makes the mesh
-    # bend the same way the frontal warp does.
-    asymmetry = float(params.get("asymmetry_correction", 0.0))
-    if asymmetry:
-        displacement = _accumulate_single_anchor_3d(
-            displacement, vertices, frame, "asymmetry_correction", asymmetry,
-            vertices[kvi[PROFILE_LANDMARK_MAP["dorsum_bridge"][1]]], coverage,
-            lateral_axis=frame["subject_left"],
-        )
-
-    # --- hump reduction ----------------------------------------------------
-    hump_pct = abs(float(params.get("hump_reduction", 0.0)))
+    # --- REGISTRY-DRIVEN ACCUMULATION --------------------------------------
+    # Was four hardcoded blocks naming the eleven nose sliders by hand. Now it
+    # walks REGION_REGISTRY, so a region added later gets its 3D path from its
+    # own mesh_anchors instead of needing this function edited.
+    #
+    # ORDER COMES FROM ParamSpec.mesh_order, NOT from registry order, and that is
+    # load-bearing: this accumulates into one (n, 3) array with
+    # `displacement + contribution`, float addition is not associative, and the
+    # nose's 3D order (tip_rotation, tip_projection, dorsum_height, radix_depth,
+    # columella_lift, supratip_break, then the three bilaterals, then
+    # asymmetry_correction, then the hump) is NOT its 2D order. Both have to be
+    # preserved exactly, so each is declared where it applies.
+    #
+    # radix_depth is NOT a special case here: it was "frontal-invisible" only
+    # because a frontal CAMERA looks down the axis it moves along. The mesh has
+    # that axis, so in 3D it behaves like any other parameter.
     dorsal_diagnostics: Dict[str, Any] = {}
-    if hump_pct:
-        displacement = displacement + build_dorsal_reduction_field_3d(
-            vertices, kvi, frame, min(hump_pct / 100.0, 1.0), dorsal_diagnostics
-        )
-        _record_coverage(
-            coverage, "hump_reduction", float(dorsal_diagnostics.get("max_cut", 0.0)), 0.0
-        )
+
+    def resolve_mesh_anchor(mesh_anchor: MeshAnchor) -> np.ndarray:
+        base = vertices[kvi[_resolve_anchor_token(mesh_anchor.token)]]
+        if mesh_anchor.blend_with is None:
+            return base
+        other = vertices[kvi[_resolve_anchor_token(mesh_anchor.blend_with)]]
+        return _lerp_point_3d(base, other, mesh_anchor.blend)
+
+    ordered: List[Tuple[int, RegionSpec, ParamSpec]] = []
+    for region in REGION_REGISTRY.values():
+        for index, spec in enumerate(region.params):
+            ordered.append((
+                spec.mesh_order if spec.mesh_order is not None else 1000 + index,
+                region, spec,
+            ))
+    ordered.sort(key=lambda entry: entry[0])
+
+    for _order, region, spec in ordered:
+        raw = float(params.get(spec.name, 0.0))
+        value = abs(raw) if spec.abs_value else raw
+        if not value:
+            continue
+
+        if spec.mechanism == "contour_normal":
+            builder = _MESH_CONTOUR_BUILDERS.get(spec.contour_builder or "")
+            if builder is None:
+                # A contour parameter with no 3D builder would silently do
+                # nothing on the mesh while working in 2D -- the exact
+                # two-pipelines-disagree failure audit B1 was about. Say so.
+                print(f"⚠️ {spec.name!r} is contour-driven but has no 3D builder "
+                      f"({spec.contour_builder!r}); the mesh will NOT show it "
+                      "while the 2D previews will. Add one to "
+                      "_MESH_CONTOUR_BUILDERS.")
+                continue
+            displacement = builder(
+                spec, vertices, kvi, frame, value, coverage, dorsal_diagnostics,
+                displacement,
+            )
+            continue
+
+        mesh_anchor = region.mesh_anchors.get(spec.name)
+        if mesh_anchor is None:
+            print(f"⚠️ {spec.name!r} has no mesh_anchor in region "
+                  f"{region.key!r}; it will move the 2D previews but not the "
+                  "3D mesh.")
+            continue
+        anchor_xyz = resolve_mesh_anchor(mesh_anchor)
+
+        if spec.mechanism == "bilateral":
+            displacement = _accumulate_bilateral_3d(
+                displacement, vertices, frame, spec.name, value, anchor_xyz,
+                kvi, coverage,
+            )
+        elif spec.mechanism == "gaussian":
+            # FIX (audit B4), preserved. asymmetry_correction used to run along
+            # frame["lateral"] and print a "direction is a coin flip, verify
+            # against a render" warning. Both were wrong. frame["lateral"]'s sign
+            # is chosen to keep the frame right-handed in whatever coordinate
+            # system the vertices arrived in -- on anything that came through
+            # project_canonical_to_view that means it points at the patient's
+            # RIGHT, so the correction came out MIRRORED relative to the 2D
+            # frontal preview, deterministically rather than randomly. The
+            # direction was never undetermined: the BFM has fixed topology, so
+            # kvi[KP68_LEFT_EYE_INNER] names the subject's left inner canthus no
+            # matter what the camera saw. That is what frame["subject_left"]
+            # resolves, and it is now declared on the MeshAnchor instead of being
+            # an if-branch on the parameter's name.
+            lateral_axis = (
+                frame[mesh_anchor.lateral_axis] if mesh_anchor.lateral_axis else None
+            )
+            displacement = _accumulate_single_anchor_3d(
+                displacement, vertices, frame, spec.name, value, anchor_xyz,
+                coverage, lateral_axis=lateral_axis,
+            )
+        elif spec.mechanism in ("photometric", "derived"):
+            # Photometric parameters change pixels, not vertices; a "derived"
+            # parameter is computed from others and carries no field of its own.
+            continue
+        else:
+            raise ValueError(
+                f"region {region.key!r} parameter {spec.name!r} declares unknown "
+                f"mechanism {spec.mechanism!r} for the 3D path."
+            )
 
     displaced = (vertices + displacement).astype(np.float32)
 
