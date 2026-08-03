@@ -49,3 +49,6 @@ coverage/
 
 # Optional
 *.local
+# Python bytecode (a .pyc was committed by accident during the region refactor)
+__pycache__/
+*.py[cod]
