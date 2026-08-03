@@ -8854,7 +8854,9 @@ def _self_test_region_mask_partition() -> None:
     left = _smoothstep((60.0 - np.abs(xs - 200.0)) / 60.0)
     right = _smoothstep((60.0 - np.abs(xs - 280.0)) / 60.0)
     stack = np.stack([np.tile(left, (height, 1)), np.tile(right, (height, 1))], axis=0)
-    smooth_row = np.clip(_smooth_max_stack(stack), 0.0, 1.0)[height // 2]
+    # Through compose_region_masks, not _smooth_max_stack directly: the point is
+    # to cover the function overlapping regions will actually go through.
+    smooth_row = compose_region_masks([stack[0], stack[1]])[height // 2]
     hard_row = np.maximum(stack[0], stack[1])[height // 2]
     seam = slice(230, 251)
     if float(np.abs(np.gradient(np.gradient(hard_row)))[seam].max()) <= 0.0:
@@ -8868,6 +8870,26 @@ def _self_test_region_mask_partition() -> None:
         problems.append(
             f"   _smooth_max_stack composition is not smoother than np.maximum "
             f"across the seam (|h''| {smooth_curv:.3e} vs {hard_curv:.3e})")
+
+    # 4) _assert_feather_headroom must accept an adequate band and REJECT a
+    #    narrow one. It is currently a checker offered to region code rather
+    #    than something the nose's legacy locks call: wiring it into those would
+    #    mean raising on faces that render fine today, which is a change to nose
+    #    behaviour this command forbids. Testing it here means the filler regions
+    #    that WILL call it inherit a checker that is known to work rather than
+    #    one that has never fired.
+    peak = 4.0
+    _assert_feather_headroom(DORSAL_GRADIENT_HEADROOM * peak, peak, "adequate band")
+    narrow_rejected = False
+    try:
+        _assert_feather_headroom(DORSAL_GRADIENT_HEADROOM * peak * 0.5, peak,
+                                 "deliberately narrow band")
+    except ValueError:
+        narrow_rejected = True
+    if not narrow_rejected:
+        problems.append(
+            "   _assert_feather_headroom accepted a band half the width its own "
+            "headroom rule requires; the check is vacuous")
 
     if problems:
         raise AssertionError(
